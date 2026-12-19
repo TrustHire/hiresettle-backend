@@ -38,7 +38,7 @@ jobs:
       vulnerable: ${{ steps.audit.outputs.vulnerable }}
     steps:
       - name: Checkout ${{ matrix.branch }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ matrix.branch }}
 
