@@ -32,7 +32,7 @@
     "@aws-sdk/client-s3": "^3.0.0",
     "@aws-sdk/s3-request-presigner": "^3.0.0",
     "@bull-board/api": "^6.0.0",
-    "@bull-board/express": "^6.0.0",
+    "@bull-board/express": "^9.14.0",
     "@nestjs/apollo": "^12.2.2",
     "@nestjs/bullmq": "^10.2.0",
     "@nestjs/cache-manager": "^3.1.3",
