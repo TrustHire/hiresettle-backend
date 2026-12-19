@@ -6,6 +6,7 @@ import { Transporter } from 'nodemailer';
 import { EmailTemplate, EmailTemplateName } from './email-template.enum';
 import { renderEmailTemplate } from './email-template.renderer';
 import { BounceService } from './bounce.service';
+import { UnsubscribeService } from './unsubscribe.service';
 
 export interface SendEmailOptions {
   to: string;
@@ -13,6 +14,10 @@ export interface SendEmailOptions {
   template: EmailTemplateName;
   locale?: string;
   context?: Record<string, unknown>;
+  /** Issue #490: optional category for List-Unsubscribe headers. Set false to omit. */
+  unsubscribeCategory?: string | false;
+  /** Optional attachments (e.g. monthly CSV/PDF reports). */
+  attachments?: nodemailer.SendMailOptions['attachments'];
 }
 
 export interface EmailTemplatePreview {
@@ -42,6 +47,7 @@ export class EmailService {
   constructor(
     private readonly configService: ConfigService,
     private readonly bounceService: BounceService,
+    private readonly unsubscribeService: UnsubscribeService,
   ) {
     this.defaultLocale = this.configService.get<string>('EMAIL_DEFAULT_LOCALE', 'en');
     this.transporter = nodemailer.createTransport({
@@ -87,11 +93,19 @@ export class EmailService {
 
     const { html } = renderEmailTemplate(template, resolvedLocale, context ?? {});
 
+    // Issue #490: attach RFC 8058 one-click List-Unsubscribe headers unless opted out.
+    const headers =
+      options.unsubscribeCategory === false
+        ? undefined
+        : this.unsubscribeService.buildHeaders(to, options.unsubscribeCategory ?? 'all');
+
     await this.transporter.sendMail({
       from: this.configService.get<string>('EMAIL_FROM', 'no-reply@example.com'),
       to,
       subject,
       html,
+      headers,
+      attachments: options.attachments,
     });
 
     this.logger.log(`Sent "${template}" email to ${to} (${resolvedLocale})`);

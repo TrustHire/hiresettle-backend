@@ -6,8 +6,16 @@ import { WebhookProcessor } from "./webhook.processor";
 import { SlackProcessor } from "./slack.processor";
 import { DiscordProcessor } from "./discord.processor";
 import { TeamsProcessor } from "./teams.processor";
+import {
+  MonthlyReportsProcessor,
+  QUEUE_MONTHLY_REPORTS,
+} from "./monthly-reports.processor";
+import { MonthlyReportsService } from "./monthly-reports.service";
 import { NotificationsModule } from "../modules/notifications/notifications.module";
 import { StellarModule } from "../common/stellar/stellar.module";
+import { EmailModule } from "../email/email.module";
+import { PrismaModule } from "../common/prisma/prisma.module";
+import { DistributedLockModule } from "../common/lock/distributed-lock.module";
 
 export const QUEUE_EMAIL = "email";
 export const QUEUE_STELLAR_TX = "stellar-tx";
@@ -59,6 +67,13 @@ export const teamsQueueOptions = {
     backoff: { type: "exponential", delay: 2000 },
   },
 };
+export const monthlyReportsQueueOptions = {
+  name: QUEUE_MONTHLY_REPORTS,
+  defaultJobOptions: {
+    attempts: 3,
+    backoff: { type: "exponential", delay: 5000 },
+  },
+};
 
 @Module({
   imports: [
@@ -69,9 +84,13 @@ export const teamsQueueOptions = {
       slackQueueOptions,
       discordQueueOptions,
       teamsQueueOptions,
+      monthlyReportsQueueOptions,
     ),
     NotificationsModule,
     StellarModule,
+    EmailModule,
+    PrismaModule,
+    DistributedLockModule,
   ],
   providers: [
     EmailProcessor,
@@ -80,6 +99,8 @@ export const teamsQueueOptions = {
     SlackProcessor,
     DiscordProcessor,
     TeamsProcessor,
+    MonthlyReportsService,
+    MonthlyReportsProcessor,
   ],
 })
 export class QueuesModule {}
