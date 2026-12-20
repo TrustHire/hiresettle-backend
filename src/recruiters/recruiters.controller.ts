@@ -97,6 +97,50 @@ export class RecruitersController {
     return result;
   }
 
+  @Put('me/out-of-office')
+  async setOutOfOffice(
+    @Body()
+    body: {
+      from?: string;
+      until?: string;
+      message?: string;
+      delegateRecruiterId?: string;
+    },
+  ) {
+    const fromDate = body?.from !== undefined ? new Date(body.from) : undefined;
+    const untilDate = body?.until !== undefined ? new Date(body.until) : undefined;
+    if (!fromDate || Number.isNaN(fromDate.getTime())) {
+      throw new BadRequestException('from must be a valid date');
+    }
+    if (!untilDate || Number.isNaN(untilDate.getTime())) {
+      throw new BadRequestException('until must be a valid date');
+    }
+    if (untilDate.getTime() <= fromDate.getTime()) {
+      throw new BadRequestException('until must be after from');
+    }
+    const delegateRecruiterId = body?.delegateRecruiterId;
+    if (delegateRecruiterId !== undefined) {
+      const delegate = await this.recruitersService.findOne(delegateRecruiterId);
+      if (!delegate) {
+        throw new NotFoundException(
+          `Delegate recruiter ${delegateRecruiterId} not found`,
+        );
+      }
+      const current = await this.recruitersService.findOne('me');
+      if (current && delegate.agencyId !== current.agencyId) {
+        throw new BadRequestException(
+          'Delegate recruiter must belong to the same agency',
+        );
+      }
+    }
+    return this.recruitersService.setOutOfOffice({
+      from: fromDate,
+      until: untilDate,
+      message: body?.message,
+      delegateRecruiterId,
+    });
+  }
+
   @Get(':id')
   async findOne(@Param('id') id: string) {
     const recruiter = await this.recruitersService.findOne(id);
