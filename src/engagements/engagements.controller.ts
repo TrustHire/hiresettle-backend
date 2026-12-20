@@ -84,4 +84,44 @@ export class EngagementsController {
   ) {
     return this.engagementsService.rejectProposal(req.user, id, proposalId);
   }
+
+  @Post(':id/extension-requests')
+  async createExtensionRequest(
+    @Req() req,
+    @Param('id') id: string,
+    @Body()
+    dto: {
+      newDate: string;
+      reason: string;
+      milestoneId?: string;
+    },
+  ) {
+    return this.engagementsService.createExtensionRequest(req.user, id, dto);
+  }
+
+  @Post(':id/extension-requests/:requestId/approve')
+  async approveExtensionRequest(
+    @Req() req,
+    @Param('id') id: string,
+    @Param('requestId') requestId: string,
+  ) {
+    return this.engagementsService.approveExtensionRequest(
+      req.user,
+      id,
+      requestId,
+    );
+  }
+
+  @Post(':id/extension-requests/:requestId/decline')
+  async declineExtensionRequest(
+    @Req() req,
+    @Param('id') id: string,
+    @Param('requestId') requestId: string,
+  ) {
+    return this.engagementsService.declineExtensionRequest(
+      req.user,
+      id,
+      requestId,
+    );
+  }
 }
