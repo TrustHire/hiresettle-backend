@@ -124,4 +124,25 @@ export class EngagementsController {
       requestId,
     );
   }
+
+  @Post(':id/reassign')
+  async reassign(
+    @Req() req,
+    @Param('id') id: string,
+    @Body() dto: { companyMemberId: string },
+  ) {
+    return this.engagementsService.reassign(req.user, id, dto.companyMemberId);
+  }
+
+  @Post('reassign-bulk')
+  async reassignBulk(
+    @Req() req,
+    @Body() dto: { fromCompanyMemberId: string; toCompanyMemberId: string },
+  ) {
+    return this.engagementsService.reassignBulk(
+      req.user,
+      dto.fromCompanyMemberId,
+      dto.toCompanyMemberId,
+    );
+  }
 }
