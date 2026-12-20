@@ -327,3 +327,6 @@ MIT
 
 <!-- handsoff-issue-552 -->
 - #552: Add @mentions in engagement and milestone comments
+
+<!-- handsoff-issue-488 -->
+- #488: Add Telegram notification integration
