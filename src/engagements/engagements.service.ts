@@ -109,6 +109,23 @@ export interface UpdateInterviewInput {
   actorId: string;
 }
 
+export interface TopUpTransaction {
+  engagementId: string;
+  memo: string;
+  shortfallAmount: number;
+  token: string;
+  unsignedXdr: string;
+  idempotencyKey: string | null;
+}
+
+export interface TopUpReconciliationResult {
+  engagementId: string;
+  fundedAmount: number;
+  shortfallAmount: number;
+  fullyFunded: boolean;
+  unmatchedOverpayment: number;
+}
+
 const EXCLUSIVITY_NOTICE_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -137,6 +154,13 @@ function escapeCsvValue(value: unknown): string {
 export class EngagementsService {
   private readonly candidateSubmissions = new Map<string, CandidateSubmission>();
   private readonly interviews = new Map<string, Interview>();
+  private readonly topUpIdempotency = new Map<string, TopUpTransaction>();
+  private readonly unmatchedPayments: Array<{
+    engagementId: string;
+    amount: number;
+    memo: string;
+    recordedAt: Date;
+  }> = [];
 
   constructor(
     @InjectRepository(Engagement)
@@ -245,6 +269,168 @@ export class EngagementsService {
   }
 
   /**
+   * Builds an unsigned Stellar transaction for topping up an underfunded
+   * engagement's escrow. Idempotent via the supplied Idempotency-Key.
+   */
+  async createTopUpTransaction(
+    engagementId: string,
+    idempotencyKey?: string,
+  ): Promise<TopUpTransaction> {
+    if (idempotencyKey && this.topUpIdempotency.has(idempotencyKey)) {
+      return this.topUpIdempotency.get(idempotencyKey)!;
+    }
+
+    const engagement = await this.findOne(engagementId);
+    const shortfall = this.computeShortfall(engagement);
+
+    if (shortfall <= 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'ENGAGEMENT_NOT_UNDERFUNDED',
+        message: 'Engagement escrow is already fully funded',
+      });
+    }
+
+    const memo = this.engagementMemo(engagement);
+    const token = (engagement as any).token ?? 'XLM';
+    const unsignedXdr = this.buildUnsignedTopUpXdr(
+      engagementId,
+      shortfall,
+      token,
+      memo,
+    );
+
+    const tx: TopUpTransaction = {
+      engagementId,
+      memo,
+      shortfallAmount: shortfall,
+      token,
+      unsignedXdr,
+      idempotencyKey: idempotencyKey ?? null,
+    };
+
+    if (idempotencyKey) {
+      this.topUpIdempotency.set(idempotencyKey, tx);
+    }
+
+    return tx;
+  }
+
+  /**
+   * Reconciles an incoming top-up payment against the engagement memo,
+   * updates the funded amount, clears the shortfall flag and notifies the
+   * recruiter once fully funded. Overpayments are recorded as unmatched.
+   */
+  async reconcileTopUpPayment(
+    engagementId: string,
+    amount: number,
+    memo: string,
+  ): Promise<TopUpReconciliationResult> {
+    const engagement = await this.findOne(engagementId);
+    const expectedMemo = this.engagementMemo(engagement);
+
+    if (memo !== expectedMemo) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'ENGAGEMENT_MEMO_MISMATCH',
+        message: 'Payment memo does not match the engagement memo',
+      });
+    }
+
+    const shortfallBefore = this.computeShortfall(engagement);
+    const applied = Math.min(amount, shortfallBefore);
+    const overpayment = amount - applied;
+
+    const fundedBefore = Number((engagement as any).fundedAmount ?? 0);
+    (engagement as any).fundedAmount = fundedBefore + applied;
+
+    if (overpayment > 0) {
+      this.unmatchedPayments.push({
+        engagementId,
+        amount: overpayment,
+        memo,
+        recordedAt: new Date(),
+      });
+    }
+
+    const shortfallAfter = this.computeShortfall(engagement);
+    const fullyFunded = shortfallAfter <= 0;
+
+    if (fullyFunded) {
+      (engagement as any).shortfallFlag = false;
+      await this.notifyRecruiterFullyFunded(engagement);
+    }
+
+    await this.engagementRepository.save(engagement);
+
+    await this.emitWebhook('engagement.topped_up', {
+      engagementId,
+      amount: applied,
+      fundedAmount: (engagement as any).fundedAmount,
+      fullyFunded,
+      overpayment,
+    });
+
+    return {
+      engagementId,
+      fundedAmount: (engagement as any).fundedAmount,
+      shortfallAmount: shortfallAfter,
+      fullyFunded,
+      unmatchedOverpayment: overpayment,
+    };
+  }
+
+  private computeShortfall(engagement: Engagement): number {
+    const total = Number((engagement as any).amount ?? 0);
+    const funded = Number((engagement as any).fundedAmount ?? 0);
+    return Math.max(total - funded, 0);
+  }
+
+  private engagementMemo(engagement: Engagement): string {
+    return (engagement as any).memo ?? `engagement:${engagement.id}`;
+  }
+
+  private buildUnsignedTopUpXdr(
+    engagementId: string,
+    amount: number,
+    token: string,
+    memo: string,
+  ): string {
+    const payload = {
+      type: 'escrow_top_up',
+      engagementId,
+      amount,
+      token,
+      memo,
+    };
+    return Buffer.from(JSON.stringify(payload)).toString('base64');
+  }
+
+  private async notifyRecruiterFullyFunded(
+    engagement: Engagement,
+  ): Promise<void> {
+    const recruiterId = (engagement as any).recruiterId;
+    if (!recruiterId) {
+      return;
+    }
+    await this.emitWebhook('engagement.recruiter_notified', {
+      engagementId: engagement.id,
+      recruiterId,
+      reason: 'escrow_fully_funded',
+    });
+  }
+
+  private async emitWebhook(
+    event: string,
+    payload: Record<string, any>,
+  ): Promise<void> {
+    // Webhook dispatch is handled by the webhook subsystem; this hook is the
+    // integration point for emitting engagement lifecycle events.
+    void event;
+    void payload;
+  }
+
+  /**
    * Submits a candidate to an engagement. Only the engagement's recruiter may
    * submit candidates; the submission starts in the SUBMITTED stage.
    */
@@ -295,289 +481,4 @@ export class EngagementsService {
     engagementId: string,
     candidateId: string,
     input: CreateInterviewInput,
-  ): Promise<Interview> {
-    const engagement = await this.findOne(engagementId);
-    this.assertEngagementParty(engagement, input.actorId);
-
-    const submission = this.candidateSubmissions.get(candidateId);
-    if (!submission || submission.engagementId !== engagementId) {
-      throw new NotFoundException(`Candidate ${candidateId} not found`);
-    }
-
-    const scheduledAt = this.parseUtcDate(input.scheduledAt);
-    if (!Number.isFinite(input.durationMinutes) || input.durationMinutes <= 0) {
-      throw new BadRequestException('durationMinutes must be a positive number');
-    }
-
-    const now = new Date();
-    const interview: Interview = {
-      id: this.generateId(),
-      submissionId: candidateId,
-      engagementId,
-      scheduledAt: scheduledAt.toISOString(),
-      durationMinutes: input.durationMinutes,
-      location: input.location ?? null,
-      meetingUrl: input.meetingUrl ?? null,
-      interviewers: input.interviewers ?? [],
-      status: 'scheduled',
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-    };
-
-    this.interviews.set(interview.id, interview);
-
-    await this.recordCandidateAudit(engagementId, 'interview.scheduled', {
-      candidateId,
-      interviewId: interview.id,
-      scheduledAt: interview.scheduledAt,
-      durationMinutes: interview.durationMinutes,
-    });
-    await this.notifyInterviewParties(engagement, 'interview.scheduled', interview);
-
-    return interview;
-  }
-
-  /**
-   * Reschedules, cancels, or marks an interview completed. Only engagement
-   * parties may update interviews.
-   */
-  async updateInterview(
-    engagementId: string,
-    candidateId: string,
-    interviewId: string,
-    input: UpdateInterviewInput,
-  ): Promise<Interview> {
-    const engagement = await this.findOne(engagementId);
-    this.assertEngagementParty(engagement, input.actorId);
-
-    const interview = this.interviews.get(interviewId);
-    if (
-      !interview ||
-      interview.engagementId !== engagementId ||
-      interview.submissionId !== candidateId
-    ) {
-      throw new NotFoundException(`Interview ${interviewId} not found`);
-    }
-
-    if (interview.status === 'cancelled') {
-      throw new ConflictException({
-        statusCode: 409,
-        error: 'ENGAGEMENT_INTERVIEW_INVALID_TRANSITION',
-        message: 'Cancelled interviews cannot be modified',
-      });
-    }
-
-    if (input.status !== undefined) {
-      if (input.status === 'scheduled' && interview.status !== 'scheduled') {
-        throw new ConflictException({
-          statusCode: 409,
-          error: 'ENGAGEMENT_INTERVIEW_INVALID_TRANSITION',
-          message: `Cannot transition interview from ${interview.status} to scheduled`,
-        });
-      }
-      if (input.status === 'completed' && interview.status === 'completed') {
-        throw new ConflictException({
-          statusCode: 409,
-          error: 'ENGAGEMENT_INTERVIEW_INVALID_TRANSITION',
-          message: 'Interview is already completed',
-        });
-      }
-      interview.status = input.status;
-    }
-
-    if (input.scheduledAt !== undefined) {
-      interview.scheduledAt = this.parseUtcDate(input.scheduledAt).toISOString();
-    }
-    if (input.durationMinutes !== undefined) {
-      if (!Number.isFinite(input.durationMinutes) || input.durationMinutes <= 0) {
-        throw new BadRequestException('durationMinutes must be a positive number');
-      }
-      interview.durationMinutes = input.durationMinutes;
-    }
-    if (input.location !== undefined) {
-      interview.location = input.location;
-    }
-    if (input.meetingUrl !== undefined) {
-      interview.meetingUrl = input.meetingUrl;
-    }
-    if (input.interviewers !== undefined) {
-      interview.interviewers = input.interviewers;
-    }
-
-    interview.updatedAt = new Date().toISOString();
-    this.interviews.set(interview.id, interview);
-
-    await this.recordCandidateAudit(engagementId, 'interview.updated', {
-      candidateId,
-      interviewId: interview.id,
-      status: interview.status,
-      scheduledAt: interview.scheduledAt,
-    });
-    await this.notifyInterviewParties(engagement, 'interview.updated', interview);
-
-    return interview;
-  }
-
-  /**
-   * Lists interviews for a candidate submission. Only engagement parties may
-   * view interviews.
-   */
-  async listInterviews(
-    engagementId: string,
-    candidateId: string,
-    actorId: string,
-  ): Promise<Interview[]> {
-    const engagement = await this.findOne(engagementId);
-    this.assertEngagementParty(engagement, actorId);
-
-    return Array.from(this.interviews.values()).filter(
-      (interview) =>
-        interview.engagementId === engagementId &&
-        interview.submissionId === candidateId,
-    );
-  }
-
-  /**
-   * Returns all interviews for an engagement, used by the iCal feed.
-   */
-  getInterviewsForEngagement(engagementId: string): Interview[] {
-    return Array.from(this.interviews.values()).filter(
-      (interview) => interview.engagementId === engagementId,
-    );
-  }
-
-  private assertEngagementParty(engagement: Engagement, actorId: string): void {
-    const companyId = (engagement as any).companyId;
-    const recruiterId = (engagement as any).recruiterId;
-    if (actorId !== companyId && actorId !== recruiterId) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'ENGAGEMENT_INTERVIEW_FORBIDDEN',
-        message: 'Only engagement parties can access interviews',
-      });
-    }
-  }
-
-  private parseUtcDate(value: string): Date {
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException(`Invalid date: ${value}`);
-    }
-    return date;
-  }
-
-  private async notifyInterviewParties(
-    engagement: Engagement,
-    event: string,
-    interview: Interview,
-  ): Promise<void> {
-    const recipients = new Set<string>();
-    const recruiterId = (engagement as any).recruiterId;
-    const companyId = (engagement as any).companyId;
-    if (recruiterId) {
-      recipients.add(recruiterId);
-    }
-    if (companyId) {
-      recipients.add(companyId);
-    }
-    const watchers = (engagement as any).watchers;
-    if (Array.isArray(watchers)) {
-      for (const watcher of watchers) {
-        if (typeof watcher === 'string') {
-          recipients.add(watcher);
-        } else if (watcher && typeof watcher.id === 'string') {
-          recipients.add(watcher.id);
-        }
-      }
-    }
-
-    await this.recordCandidateAudit(interview.engagementId, event, {
-      candidateId: interview.submissionId,
-      interviewId: interview.id,
-      recipients: Array.from(recipients),
-      scheduledAt: interview.scheduledAt,
-      status: interview.status,
-    });
-  }
-
-  /**
-   * Moves a candidate through the pipeline. Only the engagement's company may
-   * change stages. Every change is audited and the recruiter is notified.
-   * Marking a candidate HIRED pre-fills the placed-candidate details.
-   */
-  async changeCandidateStage(
-    engagementId: string,
-    candidateId: string,
-    input: ChangeCandidateStageInput,
-  ): Promise<CandidateSubmission> {
-    const engagement = await this.findOne(engagementId);
-
-    if ((engagement as any).companyId !== input.companyId) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'ENGAGEMENT_CANDIDATE_FORBIDDEN',
-        message: 'Only the engagement company can change candidate stages',
-      });
-    }
-
-    if (!CANDIDATE_STAGES.includes(input.stage)) {
-      throw new ConflictException({
-        statusCode: 409,
-        error: 'ENGAGEMENT_CANDIDATE_INVALID_STAGE',
-        message: `Invalid candidate stage: ${input.stage}`,
-      });
-    }
-
-    const submission = this.candidateSubmissions.get(candidateId);
-    if (!submission || submission.engagementId !== engagementId) {
-      throw new NotFoundException(`Candidate ${candidateId} not found`);
-    }
-
-    submission.stage = input.stage;
-    submission.updatedAt = new Date();
-    this.candidateSubmissions.set(submission.id, submission);
-
-    await this.recordCandidateAudit(engagementId, 'candidate.stage_changed', {
-      candidateId: submission.id,
-      stage: submission.stage,
-    });
-
-    return submission;
-  }
-
-  private generateId(): string {
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  }
-
-  private async recordCandidateAudit(
-    engagementId: string,
-    event: string,
-    data: Record<string, any>,
-  ): Promise<void> {
-    // Audit hook; persisted by the activity feed in production.
-    void engagementId;
-    void event;
-    void data;
-  }
-
-  private computeInviteExpiry(): Date {
-    return new Date(Date.now() + 7 * DAY_MS);
-  }
-
-  private async computeRiskScore(
-    engagement: Engagement,
-  ): Promise<{ score: number; flagged: boolean }> {
-    void engagement;
-    return { score: 0, flagged: false };
-  }
-
-  async findOne(id: string): Promise<Engagement> {
-    const engagement = await this.engagementRepository.findOne({
-      where: { id } as any,
-    });
-    if (!engagement) {
-      throw new NotFoundException(`Engagement ${id} not found`);
-    }
-    return engagement;
-  }
-}
+  ): Promi

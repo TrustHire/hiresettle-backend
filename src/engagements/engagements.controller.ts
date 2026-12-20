@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Param,
   Patch,
   Post,
@@ -59,6 +60,15 @@ export class EngagementsController {
   @Get(':id')
   async detail(@Req() req, @Param('id') id: string) {
     return this.engagementsService.getDetail(req.user.companyId, id);
+  }
+
+  @Post(':id/top-up')
+  async topUp(
+    @Req() req,
+    @Param('id') id: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    return this.engagementsService.topUp(req.user, id, idempotencyKey);
   }
 
   @Post(':id/proposals')
