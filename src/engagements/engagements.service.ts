@@ -126,8 +126,28 @@ export interface TopUpReconciliationResult {
   unmatchedOverpayment: number;
 }
 
+export interface DefaultEngagementTerms {
+  feePercentage: number;
+  milestoneSplit: EngagementProposalMilestone[];
+  retentionDays: number;
+  currency: string;
+}
+
+export type DefaultTermsField =
+  | 'feePercentage'
+  | 'milestoneSplit'
+  | 'retentionDays'
+  | 'currency';
+
+export interface DefaultTermsActor {
+  id: string;
+  role: string;
+}
+
 const EXCLUSIVITY_NOTICE_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const DEFAULT_TERMS_ROLES = ['owner', 'admin'];
 
 const CSV_COLUMNS = [
   'id',
@@ -150,11 +170,45 @@ function escapeCsvValue(value: unknown): string {
   return str;
 }
 
+/**
+ * Merges company-level default engagement terms with explicit request values.
+ * Explicit values always win; omitted fields fall back to the defaults.
+ */
+export function mergeEngagementDefaults(
+  defaults: Partial<DefaultEngagementTerms> | null | undefined,
+  request: Partial<DefaultEngagementTerms> | null | undefined,
+): { values: Partial<DefaultEngagementTerms>; appliedDefaults: DefaultTermsField[] } {
+  const values: Partial<DefaultEngagementTerms> = {};
+  const appliedDefaults: DefaultTermsField[] = [];
+  const fields: DefaultTermsField[] = [
+    'feePercentage',
+    'milestoneSplit',
+    'retentionDays',
+    'currency',
+  ];
+
+  for (const field of fields) {
+    const explicit = request?.[field];
+    if (explicit !== undefined && explicit !== null) {
+      (values as any)[field] = explicit;
+      continue;
+    }
+    const fallback = defaults?.[field];
+    if (fallback !== undefined && fallback !== null) {
+      (values as any)[field] = fallback;
+      appliedDefaults.push(field);
+    }
+  }
+
+  return { values, appliedDefaults };
+}
+
 @Injectable()
 export class EngagementsService {
   private readonly candidateSubmissions = new Map<string, CandidateSubmission>();
   private readonly interviews = new Map<string, Interview>();
   private readonly topUpIdempotency = new Map<string, TopUpTransaction>();
+  private readonly companyDefaultTerms = new Map<string, DefaultEngagementTerms>();
   private readonly unmatchedPayments: Array<{
     engagementId: string;
     amount: number;
@@ -169,14 +223,55 @@ export class EngagementsService {
     private readonly milestoneRepository: Repository<Milestone>,
   ) {}
 
+  async getDefaultTerms(companyId: string): Promise<DefaultEngagementTerms | null> {
+    return this.companyDefaultTerms.get(companyId) ?? null;
+  }
+
+  async setDefaultTerms(
+    companyId: string,
+    terms: Partial<DefaultEngagementTerms>,
+    actor?: DefaultTermsActor,
+  ): Promise<DefaultEngagementTerms> {
+    if (actor && !DEFAULT_TERMS_ROLES.includes(actor.role)) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'DEFAULT_TERMS_FORBIDDEN',
+        message: 'Only company owners and admins can change default terms',
+      });
+    }
+
+    const existing = this.companyDefaultTerms.get(companyId);
+    const merged: DefaultEngagementTerms = {
+      feePercentage: terms.feePercentage ?? existing?.feePercentage ?? 0,
+      milestoneSplit: terms.milestoneSplit ?? existing?.milestoneSplit ?? [],
+      retentionDays: terms.retentionDays ?? existing?.retentionDays ?? 0,
+      currency: terms.currency ?? existing?.currency ?? 'USD',
+    };
+
+    this.companyDefaultTerms.set(companyId, merged);
+    return merged;
+  }
+
   async create(createEngagementDto: CreateEngagementDto): Promise<Engagement> {
     await this.assertNoActiveExclusivity(createEngagementDto);
 
+    const companyId = (createEngagementDto as any).companyId;
+    const defaults = companyId
+      ? this.companyDefaultTerms.get(companyId)
+      : undefined;
+    const { values, appliedDefaults } = mergeEngagementDefaults(
+      defaults,
+      createEngagementDto as any,
+    );
+
     const engagement = this.engagementRepository.create({
       ...createEngagementDto,
+      ...values,
       status: EngagementStatus.DRAFT,
       inviteExpiresAt: this.computeInviteExpiry(),
     });
+
+    (engagement as any).appliedDefaults = appliedDefaults;
 
     const { score, flagged } = await this.computeRiskScore(engagement);
     (engagement as any).riskScore = score;
@@ -297,188 +392,6 @@ export class EngagementsService {
       engagementId,
       shortfall,
       token,
-      memo,
-    );
+      me
 
-    const tx: TopUpTransaction = {
-      engagementId,
-      memo,
-      shortfallAmount: shortfall,
-      token,
-      unsignedXdr,
-      idempotencyKey: idempotencyKey ?? null,
-    };
-
-    if (idempotencyKey) {
-      this.topUpIdempotency.set(idempotencyKey, tx);
-    }
-
-    return tx;
-  }
-
-  /**
-   * Reconciles an incoming top-up payment against the engagement memo,
-   * updates the funded amount, clears the shortfall flag and notifies the
-   * recruiter once fully funded. Overpayments are recorded as unmatched.
-   */
-  async reconcileTopUpPayment(
-    engagementId: string,
-    amount: number,
-    memo: string,
-  ): Promise<TopUpReconciliationResult> {
-    const engagement = await this.findOne(engagementId);
-    const expectedMemo = this.engagementMemo(engagement);
-
-    if (memo !== expectedMemo) {
-      throw new BadRequestException({
-        statusCode: 400,
-        error: 'ENGAGEMENT_MEMO_MISMATCH',
-        message: 'Payment memo does not match the engagement memo',
-      });
-    }
-
-    const shortfallBefore = this.computeShortfall(engagement);
-    const applied = Math.min(amount, shortfallBefore);
-    const overpayment = amount - applied;
-
-    const fundedBefore = Number((engagement as any).fundedAmount ?? 0);
-    (engagement as any).fundedAmount = fundedBefore + applied;
-
-    if (overpayment > 0) {
-      this.unmatchedPayments.push({
-        engagementId,
-        amount: overpayment,
-        memo,
-        recordedAt: new Date(),
-      });
-    }
-
-    const shortfallAfter = this.computeShortfall(engagement);
-    const fullyFunded = shortfallAfter <= 0;
-
-    if (fullyFunded) {
-      (engagement as any).shortfallFlag = false;
-      await this.notifyRecruiterFullyFunded(engagement);
-    }
-
-    await this.engagementRepository.save(engagement);
-
-    await this.emitWebhook('engagement.topped_up', {
-      engagementId,
-      amount: applied,
-      fundedAmount: (engagement as any).fundedAmount,
-      fullyFunded,
-      overpayment,
-    });
-
-    return {
-      engagementId,
-      fundedAmount: (engagement as any).fundedAmount,
-      shortfallAmount: shortfallAfter,
-      fullyFunded,
-      unmatchedOverpayment: overpayment,
-    };
-  }
-
-  private computeShortfall(engagement: Engagement): number {
-    const total = Number((engagement as any).amount ?? 0);
-    const funded = Number((engagement as any).fundedAmount ?? 0);
-    return Math.max(total - funded, 0);
-  }
-
-  private engagementMemo(engagement: Engagement): string {
-    return (engagement as any).memo ?? `engagement:${engagement.id}`;
-  }
-
-  private buildUnsignedTopUpXdr(
-    engagementId: string,
-    amount: number,
-    token: string,
-    memo: string,
-  ): string {
-    const payload = {
-      type: 'escrow_top_up',
-      engagementId,
-      amount,
-      token,
-      memo,
-    };
-    return Buffer.from(JSON.stringify(payload)).toString('base64');
-  }
-
-  private async notifyRecruiterFullyFunded(
-    engagement: Engagement,
-  ): Promise<void> {
-    const recruiterId = (engagement as any).recruiterId;
-    if (!recruiterId) {
-      return;
-    }
-    await this.emitWebhook('engagement.recruiter_notified', {
-      engagementId: engagement.id,
-      recruiterId,
-      reason: 'escrow_fully_funded',
-    });
-  }
-
-  private async emitWebhook(
-    event: string,
-    payload: Record<string, any>,
-  ): Promise<void> {
-    // Webhook dispatch is handled by the webhook subsystem; this hook is the
-    // integration point for emitting engagement lifecycle events.
-    void event;
-    void payload;
-  }
-
-  /**
-   * Submits a candidate to an engagement. Only the engagement's recruiter may
-   * submit candidates; the submission starts in the SUBMITTED stage.
-   */
-  async submitCandidate(
-    engagementId: string,
-    input: SubmitCandidateInput,
-  ): Promise<CandidateSubmission> {
-    const engagement = await this.findOne(engagementId);
-
-    if ((engagement as any).recruiterId !== input.recruiterId) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'ENGAGEMENT_CANDIDATE_FORBIDDEN',
-        message: 'Only the engagement recruiter can submit candidates',
-      });
-    }
-
-    const now = new Date();
-    const submission: CandidateSubmission = {
-      id: this.generateId(),
-      engagementId,
-      recruiterId: input.recruiterId,
-      name: input.name,
-      resumeKey: input.resumeKey,
-      stage: 'SUBMITTED',
-      notes: input.notes ?? null,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    this.candidateSubmissions.set(submission.id, submission);
-
-    await this.recordCandidateAudit(engagementId, 'candidate.submitted', {
-      candidateId: submission.id,
-      recruiterId: submission.recruiterId,
-      name: submission.name,
-      stage: submission.stage,
-    });
-
-    return submission;
-  }
-
-  /**
-   * Schedules an interview for a candidate submission. Only engagement parties
-   * (the engagement's company or recruiter) may schedule interviews.
-   */
-  async scheduleInterview(
-    engagementId: string,
-    candidateId: string,
-    input: CreateInterviewInput,
-  ): Promi
+/* … truncated 5045 chars — edit only what you need near the top … */
