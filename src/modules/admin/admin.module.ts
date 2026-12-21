@@ -5,6 +5,7 @@ import { AdminDeadLetterService } from './admin-dead-letter.service';
 import { AdminReportsService } from './admin-reports.service';
 import { StellarMergeDetectorService } from './stellar-merge-detector.service';
 import { AdminAuditLogsService } from './admin-audit-logs.service';
+import { AdminRiskQueueService } from './admin-risk-queue.service';
 import { AdminWebhooksService } from './admin-webhooks.service';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PrismaModule } from '../../common/prisma/prisma.module';
@@ -36,6 +37,7 @@ import { JobsService, MANAGED_QUEUES } from './jobs.service';
   ],
   controllers: [AdminController, SystemConfigController, JobsController],
   providers: [
+    AdminRiskQueueService,
     AdminUsersService,
     AdminDeadLetterService,
     AdminReportsService,

@@ -56,7 +56,21 @@ export class EngagementsService {
       });
     }
 
-    // Persist engagement as PENDING_ACCEPTANCE — on-chain submission happens on recruiter accept
+    // Risk scoring (#614)
+    const riskSignals: string[] = [];
+    let riskScore = 0;
+    const total = BigInt(mergedData.totalAmount);
+    if (total >= 5_000_0000000n) { riskScore += 40; riskSignals.push('HIGH_AMOUNT'); }
+    else if (total >= 1_000_0000000n) { riskScore += 20; riskSignals.push('MEDIUM_AMOUNT'); }
+    if (!mergedData.jobDescription) { riskScore += 10; riskSignals.push('MISSING_JOB_DESCRIPTION'); }
+    if (!mergedData.arbiterAddress) { riskScore += 10; riskSignals.push('MISSING_ARBITER'); }
+    const recruiterHistory = await this.prisma.engagement.count({ where: { recruiterAddress: mergedData.recruiterAddress, status: 'COMPLETED' } });
+    if (recruiterHistory === 0) { riskScore += 20; riskSignals.push('NEW_RECRUITER'); }
+    const thresholdCfg = await this.prisma.systemConfig.findUnique({ where: { key: 'ENGAGEMENT_RISK_REVIEW_THRESHOLD' } });
+    const threshold = thresholdCfg ? Number(thresholdCfg.value) : 50;
+    const initialStatus = (Number.isFinite(threshold) && riskScore >= threshold) ? 'PENDING_REVIEW' : 'PENDING_ACCEPTANCE';
+
+    // Persist engagement — on-chain submission happens on recruiter accept
     const engagement = await this.prisma.engagement.create({
       data: {
         id: mergedData.engagementId,
@@ -71,14 +85,16 @@ export class EngagementsService {
         location: mergedData.location,
         customFields: mergedData.customFields ?? undefined,
         targetStartDate: mergedData.targetStartDate ? new Date(mergedData.targetStartDate) : null,
-        status: 'PENDING_ACCEPTANCE',
+        status: initialStatus as any,
+        riskScore,
+        riskSignals,
         templateVersionId: templateVersion?.id,
         milestones: { create: milestoneData },
-      },
+      } as any,
       include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
     });
 
-    this.logger.log(`Engagement invite created (PENDING_ACCEPTANCE): ${engagement.id}`);
+    this.logger.log(`Engagement invite created (${initialStatus}): ${engagement.id}`);
 
     await this.notifications.notifyUser(
       mergedData.recruiterAddress,

@@ -48,6 +48,8 @@ import { AllowDuringMaintenance } from '../../common/maintenance/maintenance-mod
 import { GdprService } from '../users/gdpr.service';
 import { AuthService, RequestMeta } from '../auth/auth.service';
 import { ApiKeysService } from '../auth/api-keys.service';
+import { AdminRiskQueueService } from './admin-risk-queue.service';
+import { AdminRiskReviewDto } from './dto/admin-risk-review.dto';
 import { CreateApiKeyDto } from '../auth/dto/create-api-key.dto';
 import { UpdateApiKeyLimitsDto } from '../auth/dto/update-api-key-limits.dto';
 
@@ -70,8 +72,33 @@ export class AdminController {
     private readonly authService: AuthService,
     private readonly apiKeys: ApiKeysService,
     private readonly maintenanceMode: MaintenanceModeService,
+    private readonly riskQueue: AdminRiskQueueService,
   ) {}
 
+
+  @Get('risk-queue')
+  @ApiOperation({ summary: 'List high-risk engagements for admin review' })
+  getRiskQueue() {
+    return this.riskQueue.list();
+  }
+
+  @Post('risk-queue/:engagementId/approve')
+  @ApiOperation({ summary: 'Approve a high-risk engagement (support/superadmin)' })
+  approveRisk(@Param('engagementId') engagementId: string, @Body() dto: AdminRiskReviewDto, @Req() req: Request) {
+    return this.riskQueue.act((req.user as any)?.id, engagementId, 'approve', dto.note);
+  }
+
+  @Post('risk-queue/:engagementId/hold')
+  @ApiOperation({ summary: 'Hold a high-risk engagement in review (support/superadmin)' })
+  holdRisk(@Param('engagementId') engagementId: string, @Body() dto: AdminRiskReviewDto, @Req() req: Request) {
+    return this.riskQueue.act((req.user as any)?.id, engagementId, 'hold', dto.note);
+  }
+
+  @Post('risk-queue/:engagementId/reject')
+  @ApiOperation({ summary: 'Reject a high-risk engagement (support/superadmin)' })
+  rejectRisk(@Param('engagementId') engagementId: string, @Body() dto: AdminRiskReviewDto, @Req() req: Request) {
+    return this.riskQueue.act((req.user as any)?.id, engagementId, 'reject', dto.note);
+  }
   @Get('maintenance-mode')
   @ApiOperation({ summary: 'Get API maintenance mode status (admin only)' })
   getMaintenanceMode() {
