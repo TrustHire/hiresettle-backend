@@ -43,6 +43,8 @@ import { RequestAttachmentUploadDto } from './dto/request-attachment-upload.dto'
 import { ConfirmAttachmentUploadDto } from './dto/confirm-attachment-upload.dto';
 import { EngagementAttachmentsService } from './engagement-attachments.service';
 import { BulkArchiveDto } from './dto/bulk-archive.dto';
+import { SubmitEngagementSurveyDto } from './dto/submit-engagement-survey.dto';
+import { EngagementSurveyService } from './engagement-survey.service';
 
 @ApiTags('engagements')
 @ApiBearerAuth()
@@ -60,6 +62,7 @@ export class EngagementsController {
     private readonly savedFiltersService: SavedFiltersService,
     private readonly activityFeed: ActivityFeedService,
     private readonly attachments: EngagementAttachmentsService,
+    private readonly surveyService: EngagementSurveyService,
   ) {}
 
   @Post()
@@ -646,6 +649,35 @@ export class EngagementsController {
     return this.attachments.list(id, user);
   }
 
+  // ----------------------------------------------------------
+  // POST-ENGAGEMENT SATISFACTION SURVEY (#617)
+  // ----------------------------------------------------------
+
+  /**
+   * POST /api/v1/engagements/:id/survey
+   * Submit an NPS-style satisfaction score (0-10) with an optional comment.
+   * Only the company or recruiter party may respond, once per engagement.
+   * Answers are never exposed to the counterparty.
+   */
+  @Post(':id/survey')
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_WRITE)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Submit post-engagement satisfaction survey (engagement parties only) (#617)' })
+  @ApiParam({ name: 'id', description: 'Engagement ID' })
+  @ApiResponse({ status: 201, description: 'Survey response recorded' })
+  @ApiResponse({ status: 400, description: 'Validation failed (score must be an integer 0-10)' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Not a party to this engagement' })
+  @ApiResponse({ status: 404, description: 'Engagement not found' })
+  @ApiResponse({ status: 409, description: 'Survey already submitted by this user for this engagement' })
+  submitSurvey(
+    @Param('id') id: string,
+    @Body() dto: SubmitEngagementSurveyDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.surveyService.submit(id, user, dto);
+  }
+
   /**
    * GET /api/v1/engagements/:id/attachments/:attachmentId/download-url
    * Returns a short-lived presigned download URL (participants only).
@@ -722,5 +754,32 @@ export class EngagementsController {
   ) {
     const preset = await this.savedFiltersService.findOne(user.id, filterId);
     return this.engagementsService.findAll(preset.filters as any);
+  }
+
+  // ----------------------------------------------------------
+  // ADMIN: NPS OVER TIME (#617)
+  // ----------------------------------------------------------
+
+  /**
+   * GET /api/v1/engagements/surveys/nps
+   * Admin-only NPS over time, bucketed by period (promoters minus detractors).
+   */
+  @Get('surveys/nps')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_READ)
+  @ApiOperation({ summary: 'Get NPS over time for post-engagement surveys (ADMIN only) (#617)' })
+  @ApiQuery({ name: 'from', required: false, description: 'ISO date lower bound (inclusive)' })
+  @ApiQuery({ name: 'to', required: false, description: 'ISO date upper bound (inclusive)' })
+  @ApiQuery({ name: 'granularity', required: false, enum: ['day', 'week', 'month'], description: 'Bucket size (default: month)' })
+  @ApiResponse({ status: 200, description: 'NPS time series with per-bucket promoter/passive/detractor counts' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  getNpsOverTime(
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('granularity') granularity?: 'day' | 'week' | 'month',
+  ) {
+    return this.surveyService.getNpsOverTime({ from, to, granularity });
   }
 }

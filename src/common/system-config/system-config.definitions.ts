@@ -80,6 +80,16 @@ export const SYSTEM_CONFIG_DEFINITIONS: readonly SystemConfigDefinition[] = [
     min: '0',
     max: '1000000000000000',
   },
+  {
+    key: 'apiKeys.maxLifetimeDays',
+    type: 'integer',
+    description:
+      'Maximum lifetime in days for newly created or extended API keys (0 disables the limit)',
+    envKey: 'API_KEY_MAX_LIFETIME_DAYS',
+    defaultValue: 0,
+    min: 0,
+    max: 3650,
+  },
 ];
 
 export const SYSTEM_CONFIG_DEFINITION_MAP: ReadonlyMap<string, SystemConfigDefinition> = new Map(

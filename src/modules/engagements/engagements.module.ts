@@ -8,6 +8,7 @@ import { EngagementWatchersService } from './engagement-watchers.service';
 import { EngagementImportService } from './engagement-import.service';
 import { EngagementCandidateDetailsService } from './engagement-candidate-details.service';
 import { EngagementAttachmentsService } from './engagement-attachments.service';
+import { EngagementSurveyService } from './engagement-survey.service';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { AdminModule } from '../admin/admin.module';
 import { PrismaModule } from '../../common/prisma/prisma.module';
@@ -42,6 +43,8 @@ import { S3Module } from '../../common/s3/s3.module';
     EngagementImportService,
     EngagementCandidateDetailsService,
     EngagementAttachmentsService,
+    // Post-engagement satisfaction survey (#617)
+    EngagementSurveyService,
   ],
   exports: [
     EngagementsService,
@@ -51,6 +54,7 @@ import { S3Module } from '../../common/s3/s3.module';
     EngagementWatchersService,
     EngagementImportService,
     EngagementCandidateDetailsService,
+    EngagementSurveyService,
   ],
 })
 export class EngagementsModule {}
