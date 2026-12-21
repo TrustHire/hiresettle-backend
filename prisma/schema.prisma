@@ -254,6 +254,12 @@ model User {
   proofSlaAction             ProofSlaAction @default(ESCALATE_TO_ADMIN)
   // Recruiter capacity limit (#608): null = unlimited
   maxActiveEngagements       Int?
+  // Recruiter invoice details (#611)
+  invoiceLegalName           String?
+  invoiceAddress             String?
+  invoiceTaxId               String?
+  invoiceNumberPrefix        String?
+  invoiceNextNumber          Int            @default(1)
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -1613,4 +1619,26 @@ model AuditChainAnchor {
   createdAt  DateTime @default(now())
 
   @@map("audit_chain_anchors")
+}
+
+
+model RecruiterInvoice {
+  id             String   @id @default(uuid())
+  recruiterId    String
+  payoutId       String   @unique
+  invoiceNumber  String
+  legalName      String?
+  address        String?
+  taxId          String?
+  companyName    String?
+  companyAddress String?
+  amount         String
+  asset          String
+  txHash         String?
+  pdfKey         String?
+  createdAt      DateTime @default(now())
+
+  @@unique([recruiterId, invoiceNumber])
+  @@index([recruiterId])
+  @@map("recruiter_invoices")
 }

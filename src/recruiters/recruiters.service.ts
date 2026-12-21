@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional, Inject } from '@nestjs/common';
+import { PrismaService } from '../common/prisma/prisma.service';
+import { formatInvoiceNumber, renderInvoicePdf } from './invoice.util';
+import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Recruiter } from './recruiter.entity';
@@ -120,6 +124,7 @@ export class RecruitersService {
     private readonly disputes: Repository<Dispute>,
     @InjectRepository(MilestonePayment)
     private readonly milestonePayments: Repository<MilestonePayment>,
+    @Optional() @Inject(PrismaService) private readonly prisma?: PrismaService,
   ) {}
 
   /**
@@ -435,6 +440,137 @@ export class RecruitersService {
     });
 
     return recruiter.payoutAddress;
+  }
+
+  async setInvoiceDetails(
+    recruiterId: string,
+    details: { legalName?: string; address?: string; taxId?: string; invoiceNumberPrefix?: string },
+  ): Promise<any> {
+    if (!this.prisma) throw new BadRequestException('Invoice storage unavailable');
+    const user = await (this.prisma as any).user.findUnique({ where: { id: recruiterId } });
+    if (!user) throw new NotFoundException('Recruiter not found');
+    const data: any = {};
+    if (details.legalName !== undefined) data.invoiceLegalName = details.legalName;
+    if (details.address !== undefined) data.invoiceAddress = details.address;
+    if (details.taxId !== undefined) data.invoiceTaxId = details.taxId;
+    if (details.invoiceNumberPrefix !== undefined) data.invoiceNumberPrefix = details.invoiceNumberPrefix;
+    return (this.prisma as any).user.update({
+      where: { id: recruiterId },
+      data,
+      select: {
+        id: true,
+        invoiceLegalName: true,
+        invoiceAddress: true,
+        invoiceTaxId: true,
+        invoiceNumberPrefix: true,
+        invoiceNextNumber: true,
+      },
+    });
+  }
+
+  async getOrCreatePayoutInvoice(recruiterId: string, payoutId: string): Promise<any> {
+    if (!this.prisma) throw new BadRequestException('Invoice storage unavailable');
+
+    // Invoices are immutable once generated.
+    const existing = await (this.prisma as any).recruiterInvoice.findUnique({ where: { payoutId } });
+    if (existing) {
+      if (existing.recruiterId !== recruiterId) throw new NotFoundException('Payout not found');
+      return existing;
+    }
+
+    const payout = await (this.prisma as any).payout.findUnique({ where: { id: payoutId } });
+    if (!payout || payout.recruiterId !== recruiterId) {
+      throw new NotFoundException('Payout not found');
+    }
+    if (payout.status !== 'COMPLETED') {
+      throw new BadRequestException('Invoice is available only for released/completed payouts');
+    }
+
+    const recruiter = await (this.prisma as any).user.findUnique({ where: { id: recruiterId } });
+    if (!recruiter) throw new NotFoundException('Recruiter not found');
+
+    // Sequential numbering per recruiter, never repeats.
+    const invoice = await (this.prisma as any).$transaction(async (tx: any) => {
+      const current = await tx.user.findUnique({ where: { id: recruiterId }, select: { invoiceNextNumber: true, invoiceNumberPrefix: true, invoiceLegalName: true, invoiceAddress: true, invoiceTaxId: true, name: true } });
+      const next = current?.invoiceNextNumber ?? 1;
+      const invoiceNumber = formatInvoiceNumber({ prefix: current?.invoiceNumberPrefix, number: next });
+      await tx.user.update({ where: { id: recruiterId }, data: { invoiceNextNumber: next + 1 } });
+
+      const amount = String(payout.amountOut ?? payout.amountIn ?? payout.amount ?? '0');
+      const asset = String(payout.assetCode ?? 'USDC');
+      const txHash = payout.stellarTransactionId ?? payout.externalTransactionId ?? null;
+      const pdf = renderInvoicePdf({
+        invoiceNumber,
+        recruiterName: current?.name,
+        recruiterLegalName: current?.invoiceLegalName,
+        recruiterAddress: current?.invoiceAddress,
+        recruiterTaxId: current?.invoiceTaxId,
+        companyName: null,
+        companyAddress: null,
+        amount,
+        asset,
+        txHash,
+        payoutId,
+        issuedAt: new Date(),
+      });
+
+      const pdfKey = `invoices/${recruiterId}/${payoutId}-${invoiceNumber}.pdf`;
+      await this.uploadInvoicePdf(pdfKey, pdf);
+
+      return tx.recruiterInvoice.create({
+        data: {
+          recruiterId,
+          payoutId,
+          invoiceNumber,
+          legalName: current?.invoiceLegalName ?? null,
+          address: current?.invoiceAddress ?? null,
+          taxId: current?.invoiceTaxId ?? null,
+          companyName: null,
+          companyAddress: null,
+          amount,
+          asset,
+          txHash,
+          pdfKey,
+        },
+      });
+    });
+
+    return invoice;
+  }
+
+  private async uploadInvoicePdf(key: string, body: Buffer): Promise<void> {
+    const bucket = process.env.INVOICE_S3_BUCKET || process.env.AWS_S3_BUCKET;
+    if (!bucket) return; // local/dev fallback: invoice record still created
+    const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1';
+    const client = new S3Client({ region } as any);
+    await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: 'application/pdf' } as any));
+  }
+
+  async getPayoutInvoiceUrl(recruiterId: string, payoutId: string): Promise<{ url: string; invoice: any }> {
+    const invoice = await this.getOrCreatePayoutInvoice(recruiterId, payoutId);
+    const bucket = process.env.INVOICE_S3_BUCKET || process.env.AWS_S3_BUCKET;
+    if (!bucket || !invoice.pdfKey) {
+      // Fallback: return a data URL so the endpoint is usable in dev/test.
+      const pdf = renderInvoicePdf({
+        invoiceNumber: invoice.invoiceNumber,
+        recruiterLegalName: invoice.legalName,
+        recruiterAddress: invoice.address,
+        recruiterTaxId: invoice.taxId,
+        companyName: invoice.companyName,
+        companyAddress: invoice.companyAddress,
+        amount: invoice.amount,
+        asset: invoice.asset,
+        txHash: invoice.txHash,
+        payoutId: invoice.payoutId,
+        issuedAt: invoice.createdAt ?? new Date(),
+      });
+      return { url: `data:application/pdf;base64,${pdf.toString('base64')}`, invoice };
+    }
+    const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1';
+    const client = new S3Client({ region } as any);
+    const command = new GetObjectCommand({ Bucket: bucket, Key: invoice.pdfKey } as any);
+    const url = await getSignedUrl(client as any, command as any, { expiresIn: 3600 });
+    return { url, invoice };
   }
 
   getPendingPayoutAddressChange(recruiterId: string): PendingPayoutAddressChange | null {
