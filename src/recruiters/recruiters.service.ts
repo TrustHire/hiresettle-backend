@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Recruiter } from './recruiter.entity';
@@ -67,6 +67,34 @@ export interface PaginatedRecruiters {
   totalPages: number;
 }
 
+export interface RecruiterCapacity {
+  activeEngagements: number;
+  maxActiveEngagements: number | null;
+}
+
+export const CAPACITY_COUNTED_STATUSES = ['ACTIVE', 'FUNDED'] as const;
+
+export function isRecruiterAtCapacity(
+  activeEngagements: number,
+  maxActiveEngagements: number | null | undefined,
+): boolean {
+  if (maxActiveEngagements === null || maxActiveEngagements === undefined) return false;
+  return activeEngagements >= maxActiveEngagements;
+}
+
+export function assertRecruiterInviteCapacity(args: {
+  activeEngagements: number;
+  maxActiveEngagements: number | null | undefined;
+  force?: boolean;
+}): void {
+  if (args.force) return;
+  if (isRecruiterAtCapacity(args.activeEngagements, args.maxActiveEngagements)) {
+    const err: any = new ConflictException('Recruiter is at capacity');
+    err.response = { statusCode: 409, error: 'RECRUITER_AT_CAPACITY', message: 'Recruiter is at capacity' };
+    throw err;
+  }
+}
+
 interface LeaderboardCacheEntry {
   expiresAt: number;
   entries: LeaderboardEntry[];
@@ -98,6 +126,49 @@ export class RecruitersService {
    * Lists recruiters with optional search, minimum-rating and region filters.
    * Filters combine with each other and with pagination.
    */
+  async getCapacity(recruiterId: string): Promise<RecruiterCapacity> {
+    const recruiter: any = await (this.recruiters as any).findOne({ where: { id: recruiterId } });
+    if (!recruiter) {
+      throw new NotFoundException('Recruiter not found');
+    }
+    const activeEngagements = await (this.engagements as any).count({
+      where: [
+        { recruiterId, status: 'ACTIVE' },
+        { recruiterId, status: 'FUNDED' },
+      ],
+    });
+    return {
+      activeEngagements,
+      maxActiveEngagements: recruiter.maxActiveEngagements ?? null,
+    };
+  }
+
+  async assertInviteAllowed(recruiterId: string, opts?: { force?: boolean }): Promise<RecruiterCapacity> {
+    const capacity = await this.getCapacity(recruiterId);
+    assertRecruiterInviteCapacity({
+      activeEngagements: capacity.activeEngagements,
+      maxActiveEngagements: capacity.maxActiveEngagements,
+      force: opts?.force,
+    });
+    return capacity;
+  }
+
+  async setMaxActiveEngagements(recruiterId: string, maxActiveEngagements: number | null): Promise<any> {
+    const recruiter: any = await (this.recruiters as any).findOne({ where: { id: recruiterId } });
+    if (!recruiter) {
+      throw new NotFoundException('Recruiter not found');
+    }
+    if (maxActiveEngagements !== null) {
+      if (!Number.isInteger(maxActiveEngagements) || maxActiveEngagements < 0) {
+        throw new BadRequestException('maxActiveEngagements must be a non-negative integer or null');
+      }
+    }
+    recruiter.maxActiveEngagements = maxActiveEngagements;
+    const saved = await (this.recruiters as any).save(recruiter);
+    const capacity = await this.getCapacity(recruiterId);
+    return { ...saved, capacity };
+  }
+
   async listRecruiters(query: ListRecruitersQuery = {}): Promise<PaginatedRecruiters> {
     const page = Math.max(1, Math.floor(query.page ?? 1));
     const pageSize = Math.min(
@@ -128,13 +199,37 @@ export class RecruitersService {
 
     const [data, total] = await qb.getManyAndCount();
 
+    const enriched = await Promise.all(
+      (data as any[]).map(async (r: any) => {
+        const activeEngagements = await (this.engagements as any).count({
+          where: [
+            { recruiterId: r.id, status: 'ACTIVE' },
+            { recruiterId: r.id, status: 'FUNDED' },
+          ],
+        });
+        return {
+          ...r,
+          capacity: {
+            active: activeEngagements,
+            max: r.maxActiveEngagements ?? null,
+          },
+        };
+      }),
+    );
+
     return {
-      data,
+      data: enriched as any,
       total,
       page,
       pageSize,
       totalPages: Math.ceil(total / pageSize),
     };
+  }
+
+  // Compatibility alias used by controller
+  async findAll(query: ListRecruitersQuery = {}): Promise<any> {
+    const res = await this.listRecruiters(query);
+    return (res as any).data ?? res;
   }
 
   async getStats(recruiterId: string): Promise<RecruiterStats> {

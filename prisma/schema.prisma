@@ -252,6 +252,8 @@ model User {
   // Company proof review SLA settings (#377)
   proofSlaDays               Int            @default(7)
   proofSlaAction             ProofSlaAction @default(ESCALATE_TO_ADMIN)
+  // Recruiter capacity limit (#608): null = unlimited
+  maxActiveEngagements       Int?
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 

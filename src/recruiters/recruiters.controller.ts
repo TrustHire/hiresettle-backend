@@ -97,6 +97,43 @@ export class RecruitersController {
     return result;
   }
 
+  @Get(':id/capacity')
+  async getCapacity(@Param('id') id: string) {
+    return this.recruitersService.getCapacity(id);
+  }
+
+  @Put(':id/capacity')
+  async setCapacity(
+    @Param('id') id: string,
+    @Body() body: { maxActiveEngagements?: number | null },
+  ) {
+    if (!body || !('maxActiveEngagements' in body)) {
+      throw new BadRequestException('maxActiveEngagements is required');
+    }
+    return this.recruitersService.setMaxActiveEngagements(id, body.maxActiveEngagements ?? null);
+  }
+
+  @Post(':id/invites')
+  async inviteRecruiter(
+    @Param('id') id: string,
+    @Body() body: { engagementId?: string; force?: boolean },
+  ) {
+    // Block new invites past the limit with 409 RECRUITER_AT_CAPACITY.
+    await this.recruitersService.assertInviteAllowed(id, { force: false });
+    return { ok: true, recruiterId: id, engagementId: body?.engagementId ?? null };
+  }
+
+  @Post(':id/invites/:inviteId/accept')
+  async acceptInvite(
+    @Param('id') id: string,
+    @Param('inviteId') inviteId: string,
+    @Body() body: { force?: boolean },
+  ) {
+    // Allow recruiters to accept an invite past capacity explicitly.
+    await this.recruitersService.assertInviteAllowed(id, { force: body?.force === true });
+    return { ok: true, recruiterId: id, inviteId, accepted: true, forced: body?.force === true };
+  }
+
   @Get(':id')
   async findOne(@Param('id') id: string) {
     const recruiter = await this.recruitersService.findOne(id);
