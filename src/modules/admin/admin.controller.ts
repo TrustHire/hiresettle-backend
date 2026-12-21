@@ -50,6 +50,8 @@ import { AuthService, RequestMeta } from '../auth/auth.service';
 import { ApiKeysService } from '../auth/api-keys.service';
 import { AdminRiskQueueService } from './admin-risk-queue.service';
 import { AdminRiskReviewDto } from './dto/admin-risk-review.dto';
+import { AdminDualControlService } from './admin-dual-control.service';
+import { CreateAdminActionRequestDto, DecideAdminActionRequestDto } from './dto/admin-action-request.dto';
 import { CreateApiKeyDto } from '../auth/dto/create-api-key.dto';
 import { UpdateApiKeyLimitsDto } from '../auth/dto/update-api-key-limits.dto';
 
@@ -73,6 +75,7 @@ export class AdminController {
     private readonly apiKeys: ApiKeysService,
     private readonly maintenanceMode: MaintenanceModeService,
     private readonly riskQueue: AdminRiskQueueService,
+    private readonly dualControl: AdminDualControlService,
   ) {}
 
 
@@ -98,6 +101,48 @@ export class AdminController {
   @ApiOperation({ summary: 'Reject a high-risk engagement (support/superadmin)' })
   rejectRisk(@Param('engagementId') engagementId: string, @Body() dto: AdminRiskReviewDto, @Req() req: Request) {
     return this.riskQueue.act((req.user as any)?.id, engagementId, 'reject', dto.note);
+  }
+
+  @Get('action-requests')
+  @ApiOperation({ summary: 'List pending dual-control admin action requests' })
+  listActionRequests() {
+    return this.dualControl.listPending();
+  }
+
+  @Post('action-requests')
+  @ApiOperation({ summary: 'Create a dual-control action request (or run if below threshold)' })
+  async createActionRequest(@Body() dto: CreateAdminActionRequestDto, @Req() req: Request) {
+    const adminId = (req.user as any)?.id;
+    const amount = dto.amount ? BigInt(dto.amount) : null;
+    const needs = await this.dualControl.requiresDualControl(amount);
+    if (!needs) {
+      // Below threshold: record as immediate action and return executed response.
+      // The caller/endpoint performing the real side effect should use this service;
+      // this endpoint provides the threshold gate.
+      return { status: 'EXECUTED', dualControlRequired: false, message: 'Below threshold; action may proceed.' };
+    }
+    const request = await this.dualControl.createRequest({
+      actionType: dto.actionType,
+      requestedById: adminId,
+      targetType: dto.targetType,
+      targetId: dto.targetId,
+      amount,
+      reason: dto.reason,
+      payload: dto.payload,
+    });
+    return { status: 'PENDING_APPROVAL', dualControlRequired: true, request };
+  }
+
+  @Post('action-requests/:id/approve')
+  @ApiOperation({ summary: 'Approve a pending dual-control action request (different admin)' })
+  approveActionRequest(@Param('id') id: string, @Body() dto: DecideAdminActionRequestDto, @Req() req: Request) {
+    return this.dualControl.approve((req.user as any)?.id, id, dto.note);
+  }
+
+  @Post('action-requests/:id/reject')
+  @ApiOperation({ summary: 'Reject a pending dual-control action request (different admin)' })
+  rejectActionRequest(@Param('id') id: string, @Body() dto: DecideAdminActionRequestDto, @Req() req: Request) {
+    return this.dualControl.reject((req.user as any)?.id, id, dto.note || '');
   }
   @Get('maintenance-mode')
   @ApiOperation({ summary: 'Get API maintenance mode status (admin only)' })

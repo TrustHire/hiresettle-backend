@@ -1639,3 +1639,42 @@ model MilestonePayout {
   @@unique([engagementId, milestoneIndex])
   @@map("milestone_payouts")
 }
+
+
+// Dual-control approval requests for high-value admin actions (#615).
+enum AdminActionType {
+  FORCE_RELEASE
+  REFUND
+  DISPUTE_RESOLUTION
+}
+
+enum AdminActionRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+model AdminActionRequest {
+  id            String                   @id @default(uuid())
+  actionType    AdminActionType
+  status        AdminActionRequestStatus @default(PENDING)
+  requestedById String
+  approvedById  String?
+  targetType    String
+  targetId      String
+  amount        BigInt?
+  reason        String
+  payload       Json?
+  decisionNote  String?
+  expiresAt     DateTime
+  decidedAt     DateTime?
+  executedAt    DateTime?
+  createdAt     DateTime                 @default(now())
+  updatedAt     DateTime                 @updatedAt
+
+  @@index([status, expiresAt])
+  @@index([requestedById])
+  @@index([targetType, targetId])
+  @@map("admin_action_requests")
+}
