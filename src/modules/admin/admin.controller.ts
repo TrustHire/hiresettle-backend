@@ -50,6 +50,8 @@ import { AuthService, RequestMeta } from '../auth/auth.service';
 import { ApiKeysService } from '../auth/api-keys.service';
 import { CreateApiKeyDto } from '../auth/dto/create-api-key.dto';
 import { UpdateApiKeyLimitsDto } from '../auth/dto/update-api-key-limits.dto';
+import { CompaniesService } from '../companies/companies.service';
+import { HideCompanyReviewDto } from '../companies/dto/hide-company-review.dto';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -70,6 +72,7 @@ export class AdminController {
     private readonly authService: AuthService,
     private readonly apiKeys: ApiKeysService,
     private readonly maintenanceMode: MaintenanceModeService,
+    private readonly companiesService: CompaniesService,
   ) {}
 
   @Get('maintenance-mode')
@@ -460,5 +463,24 @@ export class AdminController {
   @ApiParam({ name: 'id', description: 'API key ID' })
   getApiKeyUsage(@Param('id') id: string) {
     return this.apiKeys.getUsage(id);
+  }
+
+  // ────────────────────────────────────────────────────────────────
+  // Issue #616 — Company reviews moderation
+  // ────────────────────────────────────────────────────────────────
+
+  @Patch('company-reviews/:reviewId/hide')
+  @ApiOperation({ summary: 'Hide or unhide an abusive company review (ADMIN only)' })
+  @ApiParam({ name: 'reviewId', description: 'Company review ID' })
+  @ApiResponse({ status: 200, description: 'Company review visibility updated' })
+  @ApiResponse({ status: 400, description: 'Invalid request body' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Company review not found' })
+  hideCompanyReview(
+    @Param('reviewId') reviewId: string,
+    @Body() dto: HideCompanyReviewDto,
+  ) {
+    return this.companiesService.setCompanyReviewHidden(reviewId, dto.hidden);
   }
 }

@@ -98,6 +98,10 @@ Notes:
 - `ADMIN` cannot modify or remove an `OWNER`.
 - Members cannot change their own role.
 
+## Single Sign-On
+
+Enterprise companies can manage membership through SAML or OIDC instead of email invites. See the [Single Sign-On guide](./sso.md) for configuring SAML/OIDC, domain verification and auto-join, and troubleshooting common SSO errors.
+
 ## Change a Member's Role
 
 ```http
