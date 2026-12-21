@@ -234,6 +234,8 @@ model User {
   kycReviewedBy  String?        // admin userId who approved/rejected
   kycRejectionReason String?
   locale         String         @default("en") // email template locale, falls back to English (#281)
+  preferredPayoutAsset String?  // Recruiter preferred payout asset (must be in ALLOWED_TOKENS)
+  maxPayoutSlippageBps Int?     @default(100) // Max slippage for path payments, basis points
   allowedCustomFields String[]  @default([]) // COMPANY only: permitted keys for engagement customFields
   slackWebhookUrl String?       // Slack incoming-webhook URL for notification alerts (#277)
   discordWebhookUrl String?     // Discord incoming-webhook URL for notification alerts (#278)
@@ -1611,4 +1613,23 @@ model AuditChainAnchor {
   createdAt  DateTime @default(now())
 
   @@map("audit_chain_anchors")
+}
+
+
+// Records actual payout delivery details for a released milestone (#612).
+model MilestonePayout {
+  id              String   @id @default(uuid())
+  engagementId    String
+  milestoneIndex  Int
+  sourceAsset     String
+  sourceAmount    String
+  deliveredAsset  String
+  deliveredAmount String
+  exchangeRate    String
+  pathUsed        Boolean  @default(false)
+  txHash          String
+  createdAt       DateTime @default(now())
+
+  @@unique([engagementId, milestoneIndex])
+  @@map("milestone_payouts")
 }
