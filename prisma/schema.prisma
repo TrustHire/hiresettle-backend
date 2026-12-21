@@ -1642,3 +1642,18 @@ model RecruiterInvoice {
   @@index([recruiterId])
   @@map("recruiter_invoices")
 }
+
+
+model RecruiterInviteImport {
+  id          String   @id @default(uuid())
+  companyId   String
+  fileHash    String
+  fileName    String
+  totalRows   Int
+  createdById String
+  createdAt   DateTime @default(now())
+
+  @@unique([companyId, fileHash])
+  @@index([companyId])
+  @@map("recruiter_invite_imports")
+}
