@@ -388,6 +388,10 @@ model Engagement {
   tags             String[]          @default([])  // free-form labels for dashboard filtering (#252)
   archivedAt       DateTime?         // soft-archive timestamp — excluded from default list views
   requiredApprovals Int              @default(1) // number of distinct approvals required before a milestone can be confirmed
+  sequentialMilestones Boolean       @default(false) // #473 — milestone N is blocked until N-1 is confirmed
+  confidential     Boolean           @default(false) // #569 — mask company identity until the recruiter accepts the NDA
+  ndaAccepted      Boolean           @default(false) // #569 — recruiter accepted the NDA for a confidential engagement
+  ndaAcceptedAt    DateTime?         // #569 — timestamp of NDA acceptance
   // Placed candidate details (PII) (#368)
   candidateName     String?
   candidateEmail    String?

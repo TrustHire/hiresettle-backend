@@ -265,8 +265,35 @@ export class MilestonesService {
     });
   }
 
+  /**
+   * When an engagement opts into sequential milestones (#473), milestone N
+   * cannot be confirmed until milestone N-1 is CONFIRMED.
+   */
+  private async assertSequentialOrder(engagement: any, milestoneIndex: number): Promise<void> {
+    if (!engagement?.sequentialMilestones) return;
+    if (milestoneIndex <= 0) return;
+
+    const previous = await this.prisma.milestone.findUnique({
+      where: {
+        engagementId_milestoneIndex: {
+          engagementId: engagement.id,
+          milestoneIndex: milestoneIndex - 1,
+        },
+      },
+    });
+
+    if (!previous || previous.status !== MilestoneStatus.CONFIRMED) {
+      throw new ConflictException(
+        `Milestone ${milestoneIndex} cannot be confirmed until milestone ${milestoneIndex - 1} is confirmed.`,
+      );
+    }
+  }
+
   async confirmMilestone(engagementId: string, milestoneIndex: number) {
     const milestone = await this.findOne(engagementId, milestoneIndex);
+    const engagement = await this.prisma.engagement.findUnique({ where: { id: engagementId } });
+    if (!engagement) throw new NotFoundException('Engagement not found');
+    await this.assertSequentialOrder(engagement, milestoneIndex);
     const paymentReleased = BigInt(milestone.amount || 0);
     return this.markConfirmed(engagementId, milestoneIndex, paymentReleased);
   }
@@ -281,6 +308,8 @@ export class MilestonesService {
 
     const engagement = await this.prisma.engagement.findUnique({ where: { id: engagementId } });
     if (!engagement) throw new NotFoundException('Engagement not found');
+
+    await this.assertSequentialOrder(engagement, milestoneIndex);
 
     const requiredApprovals = engagement.requiredApprovals || 1;
 
@@ -363,6 +392,8 @@ export class MilestonesService {
 
     const engagement = await this.prisma.engagement.findUnique({ where: { id: engagementId } });
     if (!engagement) throw new NotFoundException('Engagement not found');
+
+    await this.assertSequentialOrder(engagement, milestoneIndex);
 
     const requiredApprovals = engagement.requiredApprovals || 1;
 

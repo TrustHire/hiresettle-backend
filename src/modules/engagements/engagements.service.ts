@@ -30,6 +30,28 @@ function isEngagementOverdue(engagement: any, now = new Date()): boolean {
   return new Date(engagement.targetStartDate).getTime() < now.getTime();
 }
 
+/**
+ * True when the company identity of a confidential engagement (#569) must be hidden.
+ * The company is revealed only once the invited recruiter has accepted the NDA.
+ */
+function isCompanyMasked(engagement: any): boolean {
+  return Boolean(engagement?.confidential) && !engagement?.ndaAccepted;
+}
+
+/** Masks company-identifying fields on an engagement payload for confidential engagements (#569). */
+function maskCompanyFields(engagement: any): any {
+  if (!isCompanyMasked(engagement)) return engagement;
+  return {
+    ...engagement,
+    companyName: null,
+    companyLogo: null,
+    companyWebsite: null,
+    company: engagement.company
+      ? { ...engagement.company, name: null, logo: null, website: null }
+      : engagement.company,
+  };
+}
+
 @Injectable()
 export class EngagementsService {
   private readonly logger = new Logger(EngagementsService.name);
@@ -73,6 +95,8 @@ export class EngagementsService {
         targetStartDate: mergedData.targetStartDate ? new Date(mergedData.targetStartDate) : null,
         status: 'PENDING_ACCEPTANCE',
         templateVersionId: templateVersion?.id,
+        sequentialMilestones: mergedData.sequentialMilestones ?? false,
+        confidential: mergedData.confidential ?? false,
         milestones: { create: milestoneData },
       },
       include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
@@ -204,6 +228,8 @@ export class EngagementsService {
       targetStartDate: dto.targetStartDate,
       milestones: dto.milestones ?? templateVersion?.milestoneConfig?.milestones,
       retentionDays: dto.retentionDays ?? templateVersion?.milestoneConfig?.retentionDays,
+      sequentialMilestones: dto.sequentialMilestones ?? false,
+      confidential: dto.confidential ?? false,
     };
 
     // Validate required fields after merge
@@ -269,6 +295,8 @@ export class EngagementsService {
         status: EngagementStatus.PENDING_ACCEPTANCE,
         templateVersionId: templateVersion?.id,
         costCenterId: dto.costCenterId ?? null,
+        sequentialMilestones: mergedData.sequentialMilestones ?? false,
+        confidential: mergedData.confidential ?? false,
         milestones: { create: milestoneData },
       },
       include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
@@ -314,7 +342,7 @@ export class EngagementsService {
       });
       const pageResult = cursorPage(engagements, limit);
       return {
-        data: pageResult.data.map(this.serialize),
+        data: pageResult.data.map((e) => this.serialize(e)),
         meta: { limit, nextCursor: pageResult.nextCursor },
       };
     }
@@ -331,9 +359,40 @@ export class EngagementsService {
     ]);
 
     return {
-      data: engagements.map(this.serialize),
+      data: engagements.map((e) => this.serialize(e)),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
+  }
+
+  /**
+   * Records the invited recruiter's acceptance of the NDA for a confidential engagement (#569).
+   * Once accepted, the company identity is revealed in subsequent responses.
+   */
+  async acceptNda(engagementId: string, user: User) {
+    const engagement = await this.prisma.engagement.findUnique({
+      where: { id: engagementId },
+    });
+
+    if (!engagement) throw new NotFoundException(`Engagement ${engagementId} not found`);
+    if (engagement.recruiterAddress !== user.stellarAddress) {
+      throw new ForbiddenException('You are not the invited recruiter for this engagement');
+    }
+    if (!engagement.confidential) {
+      throw new BadRequestException('Engagement is not confidential');
+    }
+    if (engagement.ndaAccepted) {
+      throw new ConflictException('NDA has already been accepted for this engagement');
+    }
+
+    const updated = await this.prisma.engagement.update({
+      where: { id: engagementId },
+      data: { ndaAccepted: true, ndaAcceptedAt: new Date() },
+      include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
+    });
+
+    this.logger.log(`NDA accepted for engagement ${engagementId} by recruiter ${user.stellarAddress}`);
+
+    return this.serialize(updated);
   }
 
   async acceptInvite(engagementId: string, user: User) {
@@ -567,7 +626,7 @@ export class EngagementsService {
       });
       const pageResult = cursorPage(engagements, limit);
       return {
-        data: pageResult.data.map(this.serialize),
+        data: pageResult.data.map((e) => this.serialize(e)),
         meta: { limit, nextCursor: pageResult.nextCursor },
       };
     }
@@ -584,7 +643,7 @@ export class EngagementsService {
     ]);
 
     return {
-      data: engagements.map(this.serialize),
+      data: engagements.map((e) => this.serialize(e)),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -610,7 +669,10 @@ export class EngagementsService {
       }
     }
 
-    return { ...this.serializeAmounts(engagement), isOverdue: isEngagementOverdue(engagement) };
+    return {
+      ...this.serializeAmounts(maskCompanyFields(engagement)),
+      isOverdue: isEngagementOverdue(engagement),
+    };
   }
 
   /**
@@ -1103,6 +1165,39 @@ export class EngagementsService {
     return this.serialize(updated);
   }
 
+  /**
+   * Updates engagement-level settings such as sequential milestone approval (#473)
+   * and confidential mode (#569).
+   */
+  async updateSettings(
+    engagementId: string,
+    settings: { sequentialMilestones?: boolean; confidential?: boolean },
+  ): Promise<any> {
+    const engagement = await this.prisma.engagement.findUnique({
+      where: { id: engagementId },
+    });
+    if (!engagement) {
+      throw new NotFoundException(`Engagement ${engagementId} not found`);
+    }
+
+    const data: Record<string, boolean> = {};
+    if (settings.sequentialMilestones !== undefined) {
+      data.sequentialMilestones = settings.sequentialMilestones;
+    }
+    if (settings.confidential !== undefined) {
+      data.confidential = settings.confidential;
+    }
+
+    const updated = await this.prisma.engagement.update({
+      where: { id: engagementId },
+      data,
+      include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
+    });
+
+    this.logger.log(`Settings updated on engagement ${engagementId}`);
+    return this.serialize(updated);
+  }
+
   // ----------------------------------------------------------
   // CSV BULK IMPORT (#254)
   // ----------------------------------------------------------
@@ -1223,13 +1318,14 @@ export class EngagementsService {
   }
 
   private serialize(engagement: any) {
+    const masked = maskCompanyFields(engagement);
     return {
-      ...engagement,
-      totalAmount: engagement.totalAmount?.toString(),
-      releasedAmount: engagement.releasedAmount?.toString(),
-      escrowBalance: engagement.escrowBalance?.toString() ?? null,
-      isOverdue: isEngagementOverdue(engagement),
-      milestones: engagement.milestones?.map((m: any) => ({
+      ...masked,
+      totalAmount: masked.totalAmount?.toString(),
+      releasedAmount: masked.releasedAmount?.toString(),
+      escrowBalance: masked.escrowBalance?.toString() ?? null,
+      isOverdue: isEngagementOverdue(masked),
+      milestones: masked.milestones?.map((m: any) => ({
         ...m,
         paymentReleased: m.paymentReleased?.toString() ?? null,
       })),

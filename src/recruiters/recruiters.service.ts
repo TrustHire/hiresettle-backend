@@ -173,10 +173,19 @@ export class RecruitersService {
 
     const recruiters = await qb.getMany();
 
+    // Confidential engagements must not contribute to public leaderboards.
+    const confidentialCounts = await this.getConfidentialPlacementCounts(
+      recruiters.map((recruiter) => recruiter.id),
+      since,
+    );
+
     return recruiters
       .map((recruiter) => ({
         recruiterId: recruiter.id,
-        completedPlacements: recruiter.completedPlacements ?? 0,
+        completedPlacements: Math.max(
+          0,
+          (recruiter.completedPlacements ?? 0) - (confidentialCounts.get(recruiter.id) ?? 0),
+        ),
         rating: recruiter.rating ?? null,
       }))
       .sort((a, b) => {
@@ -185,6 +194,42 @@ export class RecruitersService {
         }
         return (b.rating ?? 0) - (a.rating ?? 0);
       });
+  }
+
+  /**
+   * Counts completed confidential engagements per recruiter so they can be
+   * excluded from public leaderboard and statistics calculations.
+   */
+  private async getConfidentialPlacementCounts(
+    recruiterIds: string[],
+    since: Date | null,
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (recruiterIds.length === 0) {
+      return counts;
+    }
+
+    const qb = this.engagements
+      .createQueryBuilder('engagement')
+      .select('engagement.recruiterId', 'recruiterId')
+      .addSelect('COUNT(*)', 'count')
+      .where('engagement.recruiterId IN (:...recruiterIds)', { recruiterIds })
+      .andWhere('engagement.confidential = :confidential', { confidential: true })
+      .andWhere('engagement.status = :status', { status: 'completed' });
+
+    if (since) {
+      qb.andWhere('engagement.completedAt >= :since', { since });
+    }
+
+    const rows = await qb
+      .groupBy('engagement.recruiterId')
+      .getRawMany<{ recruiterId: string; count: string }>();
+
+    for (const row of rows) {
+      counts.set(row.recruiterId, Number(row.count) || 0);
+    }
+
+    return counts;
   }
 
   /**
@@ -393,10 +438,11 @@ export class RecruitersService {
   private async getInviteResponseDurations(recruiterId: string): Promise<number[]> {
     const engagements = await this.engagements.find({
       where: { recruiterId },
-      select: ['invitedAt', 'respondedAt'],
+      select: ['invitedAt', 'respondedAt', 'confidential'],
     });
 
     return engagements
+      .filter((e) => !e.confidential)
       .filter((e) => e.invitedAt && e.respondedAt)
       .map((e) => new Date(e.respondedAt).getTime() - new Date(e.invitedAt).getTime())
       .filter((ms) => ms >= 0);
