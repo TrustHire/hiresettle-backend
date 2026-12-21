@@ -128,6 +128,8 @@ export class UsersService {
         avatarUrl: true,
         role: true,
         locale: true,
+        preferredPayoutAsset: true,
+        maxPayoutSlippageBps: true,
       },
     });
 
@@ -135,7 +137,7 @@ export class UsersService {
       throw new NotFoundException("User not found");
     }
 
-    return user;
+    return user as any;
   }
 
   async updateProfile(
@@ -156,6 +158,14 @@ export class UsersService {
       );
     }
 
+    if (dto.preferredPayoutAsset !== undefined) {
+      const allowed = (this.config?.get<string>('ALLOWED_TOKENS', '') || '')
+        .split(',').map((t) => t.trim()).filter(Boolean);
+      if (dto.preferredPayoutAsset && allowed.length > 0 && !allowed.includes(dto.preferredPayoutAsset)) {
+        throw new BadRequestException('preferredPayoutAsset must be in ALLOWED_TOKENS');
+      }
+    }
+
     const user = await this.prisma.user.update({
       where: { id: userId },
       data: {
@@ -163,7 +173,9 @@ export class UsersService {
         ...(dto.company !== undefined && { company: dto.company }),
         ...(dto.timezone !== undefined && { timezone: dto.timezone }),
         ...(dto.locale !== undefined && { locale: dto.locale }),
-      },
+        ...(dto.preferredPayoutAsset !== undefined && { preferredPayoutAsset: dto.preferredPayoutAsset || null }),
+        ...(dto.maxPayoutSlippageBps !== undefined && { maxPayoutSlippageBps: dto.maxPayoutSlippageBps }),
+      } as any,
       select: {
         name: true,
         email: true,
@@ -173,10 +185,12 @@ export class UsersService {
         avatarUrl: true,
         role: true,
         locale: true,
-      },
+        preferredPayoutAsset: true,
+        maxPayoutSlippageBps: true,
+      } as any,
     });
 
-    return user;
+    return user as any;
   }
 
   // ── Issue #356 ────────────────────────────────────────────────────────────

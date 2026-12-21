@@ -17,6 +17,7 @@ datasource db {
 
 enum EngagementStatus {
   PENDING_ACCEPTANCE
+  PENDING_REVIEW
   ACTIVE
   COMPLETED
   CANCELLED
@@ -234,6 +235,8 @@ model User {
   kycReviewedBy  String?        // admin userId who approved/rejected
   kycRejectionReason String?
   locale         String         @default("en") // email template locale, falls back to English (#281)
+  preferredPayoutAsset String?  // Recruiter preferred payout asset (must be in ALLOWED_TOKENS)
+  maxPayoutSlippageBps Int?     @default(100) // Max slippage for path payments, basis points
   allowedCustomFields String[]  @default([]) // COMPANY only: permitted keys for engagement customFields
   slackWebhookUrl String?       // Slack incoming-webhook URL for notification alerts (#277)
   discordWebhookUrl String?     // Discord incoming-webhook URL for notification alerts (#278)
@@ -400,6 +403,11 @@ model Engagement {
   fundingRateUsd    Float?
   fundingRateAt     DateTime?
   costCenterId      String?           // optional department cost center (#547)
+  riskScore         Int               @default(0)
+  riskSignals       String[]          @default([])
+  riskReviewedAt    DateTime?
+  riskReviewedBy    String?
+  riskReviewNote    String?
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
 
@@ -1611,4 +1619,62 @@ model AuditChainAnchor {
   createdAt  DateTime @default(now())
 
   @@map("audit_chain_anchors")
+}
+
+
+// Records actual payout delivery details for a released milestone (#612).
+model MilestonePayout {
+  id              String   @id @default(uuid())
+  engagementId    String
+  milestoneIndex  Int
+  sourceAsset     String
+  sourceAmount    String
+  deliveredAsset  String
+  deliveredAmount String
+  exchangeRate    String
+  pathUsed        Boolean  @default(false)
+  txHash          String
+  createdAt       DateTime @default(now())
+
+  @@unique([engagementId, milestoneIndex])
+  @@map("milestone_payouts")
+}
+
+
+// Dual-control approval requests for high-value admin actions (#615).
+enum AdminActionType {
+  FORCE_RELEASE
+  REFUND
+  DISPUTE_RESOLUTION
+}
+
+enum AdminActionRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+model AdminActionRequest {
+  id            String                   @id @default(uuid())
+  actionType    AdminActionType
+  status        AdminActionRequestStatus @default(PENDING)
+  requestedById String
+  approvedById  String?
+  targetType    String
+  targetId      String
+  amount        BigInt?
+  reason        String
+  payload       Json?
+  decisionNote  String?
+  expiresAt     DateTime
+  decidedAt     DateTime?
+  executedAt    DateTime?
+  createdAt     DateTime                 @default(now())
+  updatedAt     DateTime                 @updatedAt
+
+  @@index([status, expiresAt])
+  @@index([requestedById])
+  @@index([targetType, targetId])
+  @@map("admin_action_requests")
 }
