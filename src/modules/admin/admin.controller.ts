@@ -50,6 +50,8 @@ import { AuthService, RequestMeta } from '../auth/auth.service';
 import { ApiKeysService } from '../auth/api-keys.service';
 import { CreateApiKeyDto } from '../auth/dto/create-api-key.dto';
 import { UpdateApiKeyLimitsDto } from '../auth/dto/update-api-key-limits.dto';
+import { CandidateRetentionService } from '../submissions/candidate-retention.service';
+import { EraseCandidateDto } from './dto/erase-candidate.dto';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -70,6 +72,7 @@ export class AdminController {
     private readonly authService: AuthService,
     private readonly apiKeys: ApiKeysService,
     private readonly maintenanceMode: MaintenanceModeService,
+    private readonly candidateRetention: CandidateRetentionService,
   ) {}
 
   @Get('maintenance-mode')
@@ -460,5 +463,36 @@ export class AdminController {
   @ApiParam({ name: 'id', description: 'API key ID' })
   getApiKeyUsage(@Param('id') id: string) {
     return this.apiKeys.getUsage(id);
+  }
+
+  // ────────────────────────────────────────────────────────────────
+  // Issue #621 — Candidate submission data retention and erasure
+  // ────────────────────────────────────────────────────────────────
+
+  @Post('candidates/erase')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Erase a candidate\'s personal data across all submissions by email (ADMIN only)',
+  })
+  @ApiResponse({ status: 200, description: 'Candidate data erased; summary returned' })
+  @ApiResponse({ status: 400, description: 'Invalid email' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  async eraseCandidate(@Body() dto: EraseCandidateDto, @Req() req: Request) {
+    const adminId = (req.user as any)?.id;
+    const summary = await this.candidateRetention.eraseByEmail(dto.email);
+    await this.securityEvents.log({
+      userId: adminId,
+      action: SecurityEventAction.ADMIN_OVERRIDE,
+      ip: req.ip,
+      userAgent: req.headers['user-agent'],
+      metadata: {
+        operation: 'CANDIDATE_DATA_ERASURE',
+        anonymisedCount: summary.anonymisedCount,
+        submissionIds: summary.submissionIds,
+      },
+    });
+    return summary;
   }
 }

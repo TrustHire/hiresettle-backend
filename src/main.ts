@@ -8,6 +8,7 @@ import * as Sentry from '@sentry/node';
 import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { AppModule } from './app.module';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
+import { LocaleMiddleware } from './common/middleware/locale.middleware';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { TooManyRequestsHeadersFilter } from './common/filters/too-many-requests-headers.filter';
 import { TracingInterceptor } from './common/interceptors/tracing.interceptor';
@@ -84,9 +85,13 @@ async function bootstrap() {
   app.enableCors({
     origin: corsOriginValidator,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept-Language'],
     credentials: true,
   });
+
+  // Resolve the request locale (Accept-Language, then the user's saved locale,
+  // then English) so the global exception filter can localize error messages.
+  app.use(new LocaleMiddleware().use.bind(new LocaleMiddleware()));
 
   app.setGlobalPrefix(apiPrefix, {
     exclude: [
@@ -119,7 +124,7 @@ async function bootstrap() {
   // Ensure TooManyRequests always has required headers.
   // Keep HttpExceptionFilter as the primary formatter.
   app.useGlobalFilters(new TooManyRequestsHeadersFilter());
-  app.useGlobalFilters(new HttpExceptionFilter());
+  app.useGlobalFilters(app.get(HttpExceptionFilter));
 
   if (nodeEnv !== 'production') {
     const swaggerConfig = new DocumentBuilder()

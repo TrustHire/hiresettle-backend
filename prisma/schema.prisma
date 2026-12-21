@@ -419,6 +419,7 @@ model Engagement {
   disputes        Dispute[]
   arbiterRecusals ArbiterRecusal[]
   attachments     EngagementAttachment[]
+  submissions     CandidateSubmission[]
 
   @@index([status])
   @@index([companyAddress])
@@ -427,6 +428,7 @@ model Engagement {
   @@index([archivedAt])
   @@index([targetStartDate])
   @@index([costCenterId])
+  @@index([status, updatedAt])
   @@map("engagements")
 }
 
@@ -1611,4 +1613,82 @@ model AuditChainAnchor {
   createdAt  DateTime @default(now())
 
   @@map("audit_chain_anchors")
+}
+
+// ============================================================
+// CANDIDATE SUBMISSIONS — retention & erasure (#621)
+// ============================================================
+
+// A candidate submitted by a recruiter for an engagement. Candidate details
+// belong to people who are not platform users, so they are anonymised after
+// the retention period (or on request) while stage history is preserved.
+model CandidateSubmission {
+  id            String    @id @default(uuid())
+  engagementId  String
+  recruiterId   String
+  candidateName String?
+  candidateEmail String?
+  candidatePhone String?
+  resumeS3Key   String?   // object key of the stored resume; deleted from S3 on erasure
+  stage         String    @default("SUBMITTED")
+  stageHistory  Json      @default("[]") // append-only [{ stage, at }] kept after anonymisation
+  anonymisedAt  DateTime? // set by the retention job / erasure endpoint once PII is wiped
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  engagement Engagement @relation(fields: [engagementId], references: [id], onDelete: Cascade)
+
+  @@index([engagementId])
+  @@index([recruiterId])
+  @@index([candidateEmail])
+  @@index([anonymisedAt])
+  @@map("candidate_submissions")
+}
+
+// ============================================================
+// PUBLIC ENGAGEMENT LISTINGS — Q&A (#622) and expiry (#623)
+// ============================================================
+
+enum ListingStatus {
+  OPEN
+  CLOSED
+  EXPIRED
+}
+
+model PublicListing {
+  id          String        @id @default(uuid())
+  companyId   String
+  title       String
+  description String?
+  status      ListingStatus @default(OPEN)
+  expiresAt   DateTime      @default(dbgenerated("(now() + interval '30 days')"))
+  closedAt    DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  questions ListingQuestion[]
+
+  @@index([companyId])
+  @@index([status])
+  @@index([expiresAt])
+  @@map("public_listings")
+}
+
+// A recruiter's question on a public listing. Askers are anonymous to other
+// recruiters; the company can answer or hide a question.
+model ListingQuestion {
+  id         String    @id @default(uuid())
+  listingId  String
+  askerId    String
+  body       String    @db.Text
+  answer     String?   @db.Text
+  answeredAt DateTime?
+  hiddenAt   DateTime?
+  createdAt  DateTime  @default(now())
+
+  listing PublicListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+
+  @@index([listingId])
+  @@index([askerId])
+  @@map("listing_questions")
 }

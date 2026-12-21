@@ -11,6 +11,7 @@ import { envValidationSchema } from "./config/env.validation";
 import { AppLoggerModule } from "./common/logger/logger.module";
 import { RequestIdMiddleware } from "./common/middleware/request-id.middleware";
 import { EtagInterceptor } from "./common/interceptors/etag.interceptor";
+import { ErrorI18nModule } from "./common/i18n/error-i18n.module";
 import { SecurityEventsModule } from "./common/security-events/security-events.module";
 import { QueuesModule } from "./queues/queues.module";
 
@@ -74,6 +75,7 @@ export function shouldSkipThrottle(req: { path?: string; url?: string; originalU
     AppCacheModule,
     DistributedLockModule,
     AppLoggerModule,
+    ErrorI18nModule,
     SecurityEventsModule,
     BullModule.forRootAsync({
       imports: [ConfigModule],

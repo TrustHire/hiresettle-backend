@@ -1,5 +1,5 @@
 import {
-  Injectable, NotFoundException, ConflictException, BadRequestException, Logger, ForbiddenException, Optional,
+  Injectable, NotFoundException, ConflictException, BadRequestException, Logger, ForbiddenException, Optional, GoneException,
 } from '@nestjs/common';
 import { User, EngagementStatus, MilestoneKind, MilestoneStatus, NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -11,6 +11,13 @@ import { AuditLogService } from './audit-log.service';
 import { resolveProofRequirements } from '../milestones/proof-requirements';
 import { cursorPage } from '../../common/pagination/cursor-pagination';
 import { ExchangeRateService } from '../../common/exchange-rates/exchange-rate.service';
+import { DistributedLockService } from '../../common/locks/distributed-lock.service';
+
+/** Default lifetime of a public listing before it expires (#623). */
+const DEFAULT_LISTING_EXPIRY_DAYS = 30;
+const LISTING_EXPIRY_LOCK_KEY = 'listings:expiry-sweep';
+const LISTING_EXPIRY_LOCK_TTL_MS = 5 * 60 * 1000;
+=======
 
 const ENGAGEMENT_SORTABLE_FIELDS: Record<string, string> = {
   createdAt: 'createdAt',
@@ -39,7 +46,29 @@ export class EngagementsService {
     private readonly stellar: StellarService,
     private readonly notifications: NotificationsService,
     private readonly auditLog: AuditLogService,
+    @Optional() private readonly locks?: DistributedLockService,
   ) {}
+
+  /** Default expiry for a newly created listing (#623). */
+  private defaultListingExpiry(): Date {
+    const days = Number(process.env.LISTING_EXPIRY_DAYS) || DEFAULT_LISTING_EXPIRY_DAYS;
+    return new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+  }
+
+  /** True when the listing has passed its expiry date (#623). */
+  private isListingExpired(engagement: { expiresAt?: Date | string | null; status?: EngagementStatus }, now = new Date()): boolean {
+    if (engagement.status === EngagementStatus.EXPIRED) return true;
+    if (!engagement.expiresAt) return false;
+    return new Date(engagement.expiresAt).getTime() <= now.getTime();
+  }
+
+  /** Rejects applications to a listing that has expired (#623). */
+  private assertListingNotExpired(engagement: { expiresAt?: Date | string | null; status?: EngagementStatus }): void {
+    if (this.isListingExpired(engagement)) {
+      throw new GoneException('This listing has expired and is no longer accepting applications');
+    }
+  }
+=======
 
   // ----------------------------------------------------------
   // CREATE — validates, checks balance, submits on-chain, persists
@@ -72,6 +101,7 @@ export class EngagementsService {
         customFields: mergedData.customFields ?? undefined,
         targetStartDate: mergedData.targetStartDate ? new Date(mergedData.targetStartDate) : null,
         status: 'PENDING_ACCEPTANCE',
+        expiresAt: this.defaultListingExpiry(),
         templateVersionId: templateVersion?.id,
         milestones: { create: milestoneData },
       },
@@ -267,6 +297,7 @@ export class EngagementsService {
         salaryRange: mergedData.salaryRange,
         location: mergedData.location,
         status: EngagementStatus.PENDING_ACCEPTANCE,
+        expiresAt: this.defaultListingExpiry(),
         templateVersionId: templateVersion?.id,
         costCenterId: dto.costCenterId ?? null,
         milestones: { create: milestoneData },
@@ -349,6 +380,7 @@ export class EngagementsService {
     if (engagement.status !== EngagementStatus.PENDING_ACCEPTANCE) {
       throw new ConflictException(`Engagement is not pending acceptance (current status: ${engagement.status})`);
     }
+    this.assertListingNotExpired(engagement);
 
     // Check company balance and submit on-chain now that recruiter has accepted
     const { sufficient, balance } = await this.stellar.checkTokenBalance(
@@ -495,16 +527,27 @@ export class EngagementsService {
     includeArchived?: boolean;
     overdue?: boolean | string; // true → only engagements past their targetStartDate (#470)
     costCenterId?: string;
+    includeExpired?: boolean; // #623 — expired listings are excluded from search by default
   }) {
     const {
       companyAddress, recruiterAddress, status, search, createdFrom, createdTo, tags,
       page = 1, limit = 20, cursor, sortBy, sortOrder, includeArchived, overdue, costCenterId,
+      includeExpired,
     } = filters;
 
     const where: any = {};
     if (companyAddress) where.companyAddress = companyAddress;
     if (recruiterAddress) where.recruiterAddress = recruiterAddress;
     if (costCenterId) where.costCenterId = costCenterId;
+
+    // #623 — expired listings are excluded from search unless explicitly requested
+    if (!includeExpired) {
+      where.AND = [
+        ...(where.AND ?? []),
+        { status: { not: EngagementStatus.EXPIRED } },
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      ];
+    }
 
     if (!includeArchived) {
       where.archivedAt = null;
@@ -653,6 +696,214 @@ export class EngagementsService {
       milestonesTotal: engagement.milestones.length,
       milestonesCompleted,
     };
+  }
+
+  // ----------------------------------------------------------
+  // LISTING Q&A (#622)
+  // ----------------------------------------------------------
+
+  /**
+   * A recruiter asks a question on a public listing. The asker is stored so the
+   * company can reply, but their identity is never exposed to other recruiters.
+   */
+  async askQuestion(listingId: string, user: User, body: string) {
+    if (user.role !== UserRole.RECRUITER) {
+      throw new ForbiddenException('Only recruiters may ask questions on listings');
+    }
+    if (!body || !body.trim()) {
+      throw new BadRequestException('Question body is required');
+    }
+
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingNotExpired(listing);
+
+    const question = await this.prisma.listingQuestion.create({
+      data: { listingId, askerId: user.id, body: body.trim() },
+    });
+
+    await this.notifications.notifyUser(
+      listing.companyAddress,
+      NotificationType.ENGAGEMENT_CREATED,
+      `New question on "${listing.jobTitle}"`,
+      `A recruiter asked a question on your listing "${listing.jobTitle}".`,
+      { listingId, questionId: question.id },
+    );
+
+    return this.serializeQuestion(question, user, listing);
+  }
+
+  /** The owning company answers a question and the asker is notified. */
+  async answerQuestion(listingId: string, questionId: string, user: User, answer: string) {
+    if (!answer || !answer.trim()) {
+      throw new BadRequestException('Answer body is required');
+    }
+
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingOwner(listing, user);
+
+    const question = await this.prisma.listingQuestion.findUnique({ where: { id: questionId } });
+    if (!question || question.listingId !== listingId) {
+      throw new NotFoundException(`Question ${questionId} not found on listing ${listingId}`);
+    }
+
+    const updated = await this.prisma.listingQuestion.update({
+      where: { id: questionId },
+      data: { answer: answer.trim(), answeredAt: new Date() },
+    });
+
+    await this.notifications.notifyUserById(
+      question.askerId,
+      NotificationType.ENGAGEMENT_CREATED,
+      `Your question on "${listing.jobTitle}" was answered`,
+      `The company answered your question on "${listing.jobTitle}".`,
+      { listingId, questionId },
+    );
+
+    return this.serializeQuestion(updated, user, listing);
+  }
+
+  /** The owning company hides a question from public views. */
+  async hideQuestion(listingId: string, questionId: string, user: User) {
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingOwner(listing, user);
+
+    const question = await this.prisma.listingQuestion.findUnique({ where: { id: questionId } });
+    if (!question || question.listingId !== listingId) {
+      throw new NotFoundException(`Question ${questionId} not found on listing ${listingId}`);
+    }
+
+    const updated = await this.prisma.listingQuestion.update({
+      where: { id: questionId },
+      data: { hiddenAt: new Date() },
+    });
+
+    return this.serializeQuestion(updated, user, listing);
+  }
+
+  /**
+   * Lists questions for a listing. Hidden questions are excluded unless the
+   * viewer is the owning company. Asker identity is only revealed to the asker
+   * themselves and to the owning company.
+   */
+  async listQuestions(listingId: string, viewer?: User) {
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+
+    const isOwner = !!viewer && this.isListingOwner(listing, viewer);
+    const questions = await this.prisma.listingQuestion.findMany({
+      where: {
+        listingId,
+        ...(isOwner ? {} : { hiddenAt: null }),
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return questions.map((q) => this.serializeQuestion(q, viewer, listing));
+  }
+
+  private isListingOwner(
+    listing: { companyAddress: string; companyId?: string | null },
+    user: { id?: string; stellarAddress?: string; role?: UserRole },
+  ): boolean {
+    if (user.role === UserRole.ADMIN) return true;
+    if (listing.companyId && user.id && listing.companyId === user.id) return true;
+    return !!user.stellarAddress && listing.companyAddress === user.stellarAddress;
+  }
+
+  private assertListingOwner(
+    listing: { companyAddress: string; companyId?: string | null },
+    user: { id?: string; stellarAddress?: string; role?: UserRole },
+  ): void {
+    if (!this.isListingOwner(listing, user)) {
+      throw new ForbiddenException('Only the company that owns this listing may perform this action');
+    }
+  }
+
+  /** Strips asker identity unless the viewer is the asker or the owning company. */
+  private serializeQuestion(
+    question: any,
+    viewer: { id?: string; stellarAddress?: string; role?: UserRole } | undefined,
+    listing: { companyAddress: string; companyId?: string | null },
+  ) {
+    const canSeeAsker =
+      !!viewer && (viewer.id === question.askerId || this.isListingOwner(listing, viewer));
+    const { askerId, ...rest } = question;
+    return {
+      ...rest,
+      isOwnQuestion: !!viewer && viewer.id === question.askerId,
+      ...(canSeeAsker ? { askerId } : {}),
+    };
+  }
+
+  // ----------------------------------------------------------
+  // LISTING EXPIRY & REPOST (#623)
+  // ----------------------------------------------------------
+
+  /**
+   * Scheduled sweep: closes open listings past their `expiresAt` and notifies
+   * the owning company. Guarded by a distributed lock so only one instance runs.
+   */
+  async closeExpiredListings(now = new Date()): Promise<{ closed: number }> {
+    const run = async () => {
+      const expired = await this.prisma.engagement.findMany({
+        where: {
+          expiresAt: { lte: now },
+          status: { notIn: [EngagementStatus.EXPIRED, EngagementStatus.COMPLETED, EngagementStatus.CANCELLED] },
+        },
+      });
+
+      for (const listing of expired) {
+        await this.prisma.engagement.update({
+          where: { id: listing.id },
+          data: { status: EngagementStatus.EXPIRED },
+        });
+
+        await this.notifications.notifyUser(
+          listing.companyAddress,
+          NotificationType.ENGAGEMENT_CANCELLED,
+          `Listing expired: ${listing.jobTitle}`,
+          `Your listing "${listing.jobTitle}" (${listing.id}) has expired and is no longer visible in search. You can repost it to reopen.`,
+          { engagementId: listing.id },
+        );
+      }
+
+      if (expired.length > 0) {
+        this.logger.log(`Closed ${expired.length} expired listing(s)`);
+      }
+      return { closed: expired.length };
+    };
+
+    if (!this.locks) return run();
+    return this.locks.withLock(LISTING_EXPIRY_LOCK_KEY, LISTING_EXPIRY_LOCK_TTL_MS, run);
+  }
+
+  /** Reopens an expired listing with a fresh expiry window (company only). */
+  async repost(listingId: string, user: User, expiryDays?: number) {
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingOwner(listing, user);
+
+    if (listing.status !== EngagementStatus.EXPIRED && !this.isListingExpired(listing)) {
+      throw new ConflictException('Only an expired listing can be reposted');
+    }
+
+    const days = expiryDays && expiryDays > 0 ? expiryDays : (Number(process.env.LISTING_EXPIRY_DAYS) || DEFAULT_LISTING_EXPIRY_DAYS);
+    const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+
+    const updated = await this.prisma.engagement.update({
+      where: { id: listingId },
+      data: {
+        status: EngagementStatus.PENDING_ACCEPTANCE,
+        expiresAt,
+      },
+      include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
+    });
+
+    this.logger.log(`Listing ${listingId} reposted, new expiry ${expiresAt.toISOString()}`);
+    return this.serialize(updated);
   }
 
   // ----------------------------------------------------------
@@ -1229,6 +1480,7 @@ export class EngagementsService {
       releasedAmount: engagement.releasedAmount?.toString(),
       escrowBalance: engagement.escrowBalance?.toString() ?? null,
       isOverdue: isEngagementOverdue(engagement),
+      isExpired: this.isListingExpired(engagement),
       milestones: engagement.milestones?.map((m: any) => ({
         ...m,
         paymentReleased: m.paymentReleased?.toString() ?? null,
