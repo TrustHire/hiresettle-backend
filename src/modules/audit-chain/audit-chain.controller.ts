@@ -22,7 +22,8 @@ export class AuditChainController {
   })
   @ApiQuery({ name: 'table', required: false, enum: Object.keys(AUDIT_CHAIN_TABLES) })
   verify(@Query('table') table?: string) {
-    if (table && !(table in AUDIT_CHAIN_TABLES)) {
+    // Own keys only: `in` would also accept inherited names such as "toString".
+    if (table && !Object.prototype.hasOwnProperty.call(AUDIT_CHAIN_TABLES, table)) {
       throw new BadRequestException(`table must be one of: ${Object.keys(AUDIT_CHAIN_TABLES).join(', ')}`);
     }
     return this.auditChain.verify(table ? [table as AuditChainTable] : undefined);
