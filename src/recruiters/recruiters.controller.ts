@@ -116,41 +116,48 @@ export class RecruitersController {
     return result;
   }
 
-  @Get(':id/capacity')
-  async getCapacity(@Param('id') id: string) {
-    return this.recruitersService.getCapacity(id);
-  }
-
-  @Put(':id/capacity')
-  async setCapacity(
-    @Param('id') id: string,
-    @Body() body: { maxActiveEngagements?: number | null },
+  @Put('me/out-of-office')
+  async setOutOfOffice(
+    @Body()
+    body: {
+      from?: string;
+      until?: string;
+      message?: string;
+      delegateRecruiterId?: string;
+    },
   ) {
-    if (!body || !('maxActiveEngagements' in body)) {
-      throw new BadRequestException('maxActiveEngagements is required');
+    const fromDate = body?.from !== undefined ? new Date(body.from) : undefined;
+    const untilDate = body?.until !== undefined ? new Date(body.until) : undefined;
+    if (!fromDate || Number.isNaN(fromDate.getTime())) {
+      throw new BadRequestException('from must be a valid date');
     }
-    return this.recruitersService.setMaxActiveEngagements(id, body.maxActiveEngagements ?? null);
-  }
-
-  @Post(':id/invites')
-  async inviteRecruiter(
-    @Param('id') id: string,
-    @Body() body: { engagementId?: string; force?: boolean },
-  ) {
-    // Block new invites past the limit with 409 RECRUITER_AT_CAPACITY.
-    await this.recruitersService.assertInviteAllowed(id, { force: false });
-    return { ok: true, recruiterId: id, engagementId: body?.engagementId ?? null };
-  }
-
-  @Post(':id/invites/:inviteId/accept')
-  async acceptInvite(
-    @Param('id') id: string,
-    @Param('inviteId') inviteId: string,
-    @Body() body: { force?: boolean },
-  ) {
-    // Allow recruiters to accept an invite past capacity explicitly.
-    await this.recruitersService.assertInviteAllowed(id, { force: body?.force === true });
-    return { ok: true, recruiterId: id, inviteId, accepted: true, forced: body?.force === true };
+    if (!untilDate || Number.isNaN(untilDate.getTime())) {
+      throw new BadRequestException('until must be a valid date');
+    }
+    if (untilDate.getTime() <= fromDate.getTime()) {
+      throw new BadRequestException('until must be after from');
+    }
+    const delegateRecruiterId = body?.delegateRecruiterId;
+    if (delegateRecruiterId !== undefined) {
+      const delegate = await this.recruitersService.findOne(delegateRecruiterId);
+      if (!delegate) {
+        throw new NotFoundException(
+          `Delegate recruiter ${delegateRecruiterId} not found`,
+        );
+      }
+      const current = await this.recruitersService.findOne('me');
+      if (current && delegate.agencyId !== current.agencyId) {
+        throw new BadRequestException(
+          'Delegate recruiter must belong to the same agency',
+        );
+      }
+    }
+    return this.recruitersService.setOutOfOffice({
+      from: fromDate,
+      until: untilDate,
+      message: body?.message,
+      delegateRecruiterId,
+    });
   }
 
   @Get(':id')
