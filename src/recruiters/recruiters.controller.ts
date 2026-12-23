@@ -46,6 +46,25 @@ export class RecruitersController {
     return this.recruitersService.listSpecializations();
   }
 
+  @Put('me/invoice-details')
+  async setMyInvoiceDetails(
+    @Body() body: { recruiterId?: string; legalName?: string; address?: string; taxId?: string; invoiceNumberPrefix?: string },
+    @Query('recruiterId') recruiterIdQuery?: string,
+  ) {
+    const recruiterId = body?.recruiterId || recruiterIdQuery;
+    if (!recruiterId) throw new BadRequestException('recruiterId is required');
+    return this.recruitersService.setInvoiceDetails(recruiterId, body || {});
+  }
+
+  @Get('me/payouts/:id/invoice')
+  async getMyPayoutInvoice(
+    @Param('id') payoutId: string,
+    @Query('recruiterId') recruiterId?: string,
+  ) {
+    if (!recruiterId) throw new BadRequestException('recruiterId is required');
+    return this.recruitersService.getPayoutInvoiceUrl(recruiterId, payoutId);
+  }
+
   @Get('me/payouts')
   async getMyPayouts(
     @Query('from') from?: string,

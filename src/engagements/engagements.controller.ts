@@ -1,6 +1,8 @@
 import {
   Body,
   Controller,
+  Delete,
+  ForbiddenException,
   Get,
   Headers,
   Param,
@@ -10,6 +12,9 @@ import {
   Req,
   Res,
   UseGuards,
+  BadRequestException,
+  Optional,
+  Inject,
 } from '@nestjs/common';
 import { Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -22,7 +27,10 @@ import { UpdateInterviewDto } from './dto/update-interview.dto';
 @Controller('engagements')
 @UseGuards(JwtAuthGuard)
 export class EngagementsController {
-  constructor(private readonly engagementsService: EngagementsService) {}
+  constructor(
+    private readonly engagementsService: EngagementsService,
+    @Optional() @Inject(PrismaService) private readonly prisma?: PrismaService,
+  ) {}
 
   @Get()
   async list(@Req() req, @Query() query: ListEngagementsQueryDto) {
