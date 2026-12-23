@@ -2,7 +2,9 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Param,
+  Patch,
   Post,
   Query,
   Req,
@@ -14,6 +16,8 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { EngagementsService } from './engagements.service';
 import { ListEngagementsQueryDto } from './dto/list-engagements-query.dto';
 import { CreateEngagementProposalDto } from './dto/create-engagement-proposal.dto';
+import { CreateInterviewDto } from './dto/create-interview.dto';
+import { UpdateInterviewDto } from './dto/update-interview.dto';
 
 @Controller('engagements')
 @UseGuards(JwtAuthGuard)
@@ -58,6 +62,15 @@ export class EngagementsController {
     return this.engagementsService.getDetail(req.user.companyId, id);
   }
 
+  @Post(':id/top-up')
+  async topUp(
+    @Req() req,
+    @Param('id') id: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    return this.engagementsService.topUp(req.user, id, idempotencyKey);
+  }
+
   @Post(':id/proposals')
   async createProposal(
     @Req() req,
@@ -85,64 +98,35 @@ export class EngagementsController {
     return this.engagementsService.rejectProposal(req.user, id, proposalId);
   }
 
-  @Post(':id/extension-requests')
-  async createExtensionRequest(
+  @Post(':id/candidates/:candidateId/interviews')
+  async createInterview(
     @Req() req,
     @Param('id') id: string,
-    @Body()
-    dto: {
-      newDate: string;
-      reason: string;
-      milestoneId?: string;
-    },
+    @Param('candidateId') candidateId: string,
+    @Body() dto: CreateInterviewDto,
   ) {
-    return this.engagementsService.createExtensionRequest(req.user, id, dto);
-  }
-
-  @Post(':id/extension-requests/:requestId/approve')
-  async approveExtensionRequest(
-    @Req() req,
-    @Param('id') id: string,
-    @Param('requestId') requestId: string,
-  ) {
-    return this.engagementsService.approveExtensionRequest(
+    return this.engagementsService.createInterview(
       req.user,
       id,
-      requestId,
+      candidateId,
+      dto,
     );
   }
 
-  @Post(':id/extension-requests/:requestId/decline')
-  async declineExtensionRequest(
+  @Patch(':id/candidates/:candidateId/interviews/:interviewId')
+  async updateInterview(
     @Req() req,
     @Param('id') id: string,
-    @Param('requestId') requestId: string,
+    @Param('candidateId') candidateId: string,
+    @Param('interviewId') interviewId: string,
+    @Body() dto: UpdateInterviewDto,
   ) {
-    return this.engagementsService.declineExtensionRequest(
+    return this.engagementsService.updateInterview(
       req.user,
       id,
-      requestId,
-    );
-  }
-
-  @Post(':id/reassign')
-  async reassign(
-    @Req() req,
-    @Param('id') id: string,
-    @Body() dto: { companyMemberId: string },
-  ) {
-    return this.engagementsService.reassign(req.user, id, dto.companyMemberId);
-  }
-
-  @Post('reassign-bulk')
-  async reassignBulk(
-    @Req() req,
-    @Body() dto: { fromCompanyMemberId: string; toCompanyMemberId: string },
-  ) {
-    return this.engagementsService.reassignBulk(
-      req.user,
-      dto.fromCompanyMemberId,
-      dto.toCompanyMemberId,
+      candidateId,
+      interviewId,
+      dto,
     );
   }
 }
