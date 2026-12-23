@@ -236,6 +236,7 @@ model User {
   googleId       String?   @unique // Google OAuth subject; linked by email when an account already exists
   deletedAt      DateTime?      // GDPR anonymisation timestamp — set when erasure is requested
   anonymizedAt   DateTime?      // Set by PiiAnonymizationSchedulerService once all PII fields are wiped
+  recruiterShortlists RecruiterShortlist[] @relation("RecruiterShortlistRecruiter")
   kycStatus      KycStatus      @default(NONE)
   kycReviewedAt  DateTime?
   kycReviewedBy  String?        // admin userId who approved/rejected
@@ -259,6 +260,14 @@ model User {
   // Company proof review SLA settings (#377)
   proofSlaDays               Int            @default(7)
   proofSlaAction             ProofSlaAction @default(ESCALATE_TO_ADMIN)
+  // Recruiter capacity limit (#608): null = unlimited
+  maxActiveEngagements       Int?
+  // Recruiter invoice details (#611)
+  invoiceLegalName           String?
+  invoiceAddress             String?
+  invoiceTaxId               String?
+  invoiceNumberPrefix        String?
+  invoiceNextNumber          Int            @default(1)
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -401,6 +410,10 @@ model Engagement {
   tags             String[]          @default([])  // free-form labels for dashboard filtering (#252)
   archivedAt       DateTime?         // soft-archive timestamp — excluded from default list views
   requiredApprovals Int              @default(1) // number of distinct approvals required before a milestone can be confirmed
+  sequentialMilestones Boolean       @default(false) // #473 — milestone N is blocked until N-1 is confirmed
+  confidential     Boolean           @default(false) // #569 — mask company identity until the recruiter accepts the NDA
+  ndaAccepted      Boolean           @default(false) // #569 — recruiter accepted the NDA for a confidential engagement
+  ndaAcceptedAt    DateTime?         // #569 — timestamp of NDA acceptance
   // Placed candidate details (PII) (#368)
   candidateName     String?
   candidateEmail    String?
@@ -1683,4 +1696,59 @@ model AuditChainAnchor {
   createdAt  DateTime @default(now())
 
   @@map("audit_chain_anchors")
+}
+
+
+model RecruiterInvoice {
+  id             String   @id @default(uuid())
+  recruiterId    String
+  payoutId       String   @unique
+  invoiceNumber  String
+  legalName      String?
+  address        String?
+  taxId          String?
+  companyName    String?
+  companyAddress String?
+  amount         String
+  asset          String
+  txHash         String?
+  pdfKey         String?
+  createdAt      DateTime @default(now())
+
+  @@unique([recruiterId, invoiceNumber])
+  @@index([recruiterId])
+  @@map("recruiter_invoices")
+}
+
+
+model RecruiterInviteImport {
+  id          String   @id @default(uuid())
+  companyId   String
+  fileHash    String
+  fileName    String
+  totalRows   Int
+  createdById String
+  createdAt   DateTime @default(now())
+
+  @@unique([companyId, fileHash])
+  @@index([companyId])
+  @@map("recruiter_invite_imports")
+}
+
+
+model RecruiterShortlist {
+  id           String   @id @default(uuid())
+  engagementId String
+  recruiterId  String
+  note         String?  // private note per candidate recruiter
+  createdById  String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  recruiter User @relation("RecruiterShortlistRecruiter", fields: [recruiterId], references: [id], onDelete: Cascade)
+
+  @@unique([engagementId, recruiterId])
+  @@index([engagementId])
+  @@index([recruiterId])
+  @@map("recruiter_shortlists")
 }

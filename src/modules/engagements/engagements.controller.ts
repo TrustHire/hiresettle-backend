@@ -43,8 +43,7 @@ import { RequestAttachmentUploadDto } from './dto/request-attachment-upload.dto'
 import { ConfirmAttachmentUploadDto } from './dto/confirm-attachment-upload.dto';
 import { EngagementAttachmentsService } from './engagement-attachments.service';
 import { BulkArchiveDto } from './dto/bulk-archive.dto';
-import { SubmitEngagementSurveyDto } from './dto/submit-engagement-survey.dto';
-import { EngagementSurveyService } from './engagement-survey.service';
+import { UpdateEngagementSettingsDto } from './dto/update-engagement-settings.dto';
 
 @ApiTags('engagements')
 @ApiBearerAuth()
@@ -526,6 +525,62 @@ export class EngagementsController {
     @CurrentUser('id') adminId: string,
   ) {
     return this.engagementsService.updateEngagementStatusByAdmin(id, dto.status, dto.reason, adminId);
+  }
+
+  // ----------------------------------------------------------
+  // ENGAGEMENT SETTINGS (#473, #569)
+  // ----------------------------------------------------------
+
+  /**
+   * PATCH /api/v1/engagements/:id/settings
+   * Update engagement-level flags: sequentialMilestones (#473) and confidential (#569).
+   */
+  @Patch(':id/settings')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.COMPANY)
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_WRITE)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Update engagement settings (sequentialMilestones, confidential) (COMPANY only)' })
+  @ApiParam({ name: 'id', description: 'Engagement ID' })
+  @ApiResponse({ status: 200, description: 'Engagement settings updated' })
+  @ApiResponse({ status: 400, description: 'Validation failed' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Engagement not found' })
+  updateSettings(
+    @Param('id') id: string,
+    @Body() dto: UpdateEngagementSettingsDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.engagementsService.updateSettings(id, user, dto);
+  }
+
+  // ----------------------------------------------------------
+  // CONFIDENTIAL MODE / NDA (#569)
+  // ----------------------------------------------------------
+
+  /**
+   * POST /api/v1/engagements/:id/nda/accept
+   * Invited recruiter accepts the NDA; records acceptance timestamp and
+   * returns the engagement with the company identity unmasked.
+   */
+  @Post(':id/nda/accept')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.RECRUITER)
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_WRITE)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Accept the NDA for a confidential engagement (invited recruiter only) (#569)' })
+  @ApiParam({ name: 'id', description: 'Engagement ID' })
+  @ApiResponse({ status: 200, description: 'NDA accepted; engagement returned with company identity revealed' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Only the invited recruiter may accept the NDA' })
+  @ApiResponse({ status: 404, description: 'Engagement not found' })
+  @ApiResponse({ status: 409, description: 'Engagement is not confidential' })
+  acceptNda(
+    @Param('id') id: string,
+    @CurrentUser() user: User,
+  ) {
+    return this.engagementsService.acceptNda(id, user);
   }
 
   // ----------------------------------------------------------
