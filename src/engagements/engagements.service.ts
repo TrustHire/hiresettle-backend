@@ -74,8 +74,80 @@ export interface CreateProposalInput {
   createdBy: string;
 }
 
+export type InterviewStatus = 'scheduled' | 'completed' | 'cancelled';
+
+export interface Interview {
+  id: string;
+  submissionId: string;
+  engagementId: string;
+  scheduledAt: string;
+  durationMinutes: number;
+  location: string | null;
+  meetingUrl: string | null;
+  interviewers: string[];
+  status: InterviewStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateInterviewInput {
+  scheduledAt: string;
+  durationMinutes: number;
+  location?: string | null;
+  meetingUrl?: string | null;
+  interviewers?: string[];
+  actorId: string;
+}
+
+export interface UpdateInterviewInput {
+  scheduledAt?: string;
+  durationMinutes?: number;
+  location?: string | null;
+  meetingUrl?: string | null;
+  interviewers?: string[];
+  status?: InterviewStatus;
+  actorId: string;
+}
+
+export interface TopUpTransaction {
+  engagementId: string;
+  memo: string;
+  shortfallAmount: number;
+  token: string;
+  unsignedXdr: string;
+  idempotencyKey: string | null;
+}
+
+export interface TopUpReconciliationResult {
+  engagementId: string;
+  fundedAmount: number;
+  shortfallAmount: number;
+  fullyFunded: boolean;
+  unmatchedOverpayment: number;
+}
+
+export interface DefaultEngagementTerms {
+  feePercentage: number;
+  milestoneSplit: EngagementProposalMilestone[];
+  retentionDays: number;
+  currency: string;
+}
+
+export type DefaultTermsField =
+  | 'feePercentage'
+  | 'milestoneSplit'
+  | 'retentionDays'
+  | 'currency';
+
+export interface DefaultTermsActor {
+  id: string;
+  role: string;
+}
+
 const EXCLUSIVITY_NOTICE_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const DEFAULT_TERMS_ROLES = ['owner', 'admin'];
 
 const CSV_COLUMNS = [
   'id',
@@ -98,9 +170,51 @@ function escapeCsvValue(value: unknown): string {
   return str;
 }
 
+/**
+ * Merges company-level default engagement terms with explicit request values.
+ * Explicit values always win; omitted fields fall back to the defaults.
+ */
+export function mergeEngagementDefaults(
+  defaults: Partial<DefaultEngagementTerms> | null | undefined,
+  request: Partial<DefaultEngagementTerms> | null | undefined,
+): { values: Partial<DefaultEngagementTerms>; appliedDefaults: DefaultTermsField[] } {
+  const values: Partial<DefaultEngagementTerms> = {};
+  const appliedDefaults: DefaultTermsField[] = [];
+  const fields: DefaultTermsField[] = [
+    'feePercentage',
+    'milestoneSplit',
+    'retentionDays',
+    'currency',
+  ];
+
+  for (const field of fields) {
+    const explicit = request?.[field];
+    if (explicit !== undefined && explicit !== null) {
+      (values as any)[field] = explicit;
+      continue;
+    }
+    const fallback = defaults?.[field];
+    if (fallback !== undefined && fallback !== null) {
+      (values as any)[field] = fallback;
+      appliedDefaults.push(field);
+    }
+  }
+
+  return { values, appliedDefaults };
+}
+
 @Injectable()
 export class EngagementsService {
   private readonly candidateSubmissions = new Map<string, CandidateSubmission>();
+  private readonly interviews = new Map<string, Interview>();
+  private readonly topUpIdempotency = new Map<string, TopUpTransaction>();
+  private readonly companyDefaultTerms = new Map<string, DefaultEngagementTerms>();
+  private readonly unmatchedPayments: Array<{
+    engagementId: string;
+    amount: number;
+    memo: string;
+    recordedAt: Date;
+  }> = [];
 
   constructor(
     @InjectRepository(Engagement)
@@ -109,14 +223,55 @@ export class EngagementsService {
     private readonly milestoneRepository: Repository<Milestone>,
   ) {}
 
+  async getDefaultTerms(companyId: string): Promise<DefaultEngagementTerms | null> {
+    return this.companyDefaultTerms.get(companyId) ?? null;
+  }
+
+  async setDefaultTerms(
+    companyId: string,
+    terms: Partial<DefaultEngagementTerms>,
+    actor?: DefaultTermsActor,
+  ): Promise<DefaultEngagementTerms> {
+    if (actor && !DEFAULT_TERMS_ROLES.includes(actor.role)) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'DEFAULT_TERMS_FORBIDDEN',
+        message: 'Only company owners and admins can change default terms',
+      });
+    }
+
+    const existing = this.companyDefaultTerms.get(companyId);
+    const merged: DefaultEngagementTerms = {
+      feePercentage: terms.feePercentage ?? existing?.feePercentage ?? 0,
+      milestoneSplit: terms.milestoneSplit ?? existing?.milestoneSplit ?? [],
+      retentionDays: terms.retentionDays ?? existing?.retentionDays ?? 0,
+      currency: terms.currency ?? existing?.currency ?? 'USD',
+    };
+
+    this.companyDefaultTerms.set(companyId, merged);
+    return merged;
+  }
+
   async create(createEngagementDto: CreateEngagementDto): Promise<Engagement> {
     await this.assertNoActiveExclusivity(createEngagementDto);
 
+    const companyId = (createEngagementDto as any).companyId;
+    const defaults = companyId
+      ? this.companyDefaultTerms.get(companyId)
+      : undefined;
+    const { values, appliedDefaults } = mergeEngagementDefaults(
+      defaults,
+      createEngagementDto as any,
+    );
+
     const engagement = this.engagementRepository.create({
       ...createEngagementDto,
+      ...values,
       status: EngagementStatus.DRAFT,
       inviteExpiresAt: this.computeInviteExpiry(),
     });
+
+    (engagement as any).appliedDefaults = appliedDefaults;
 
     const { score, flagged } = await this.computeRiskScore(engagement);
     (engagement as any).riskScore = score;
@@ -209,490 +364,34 @@ export class EngagementsService {
   }
 
   /**
-   * Submits a candidate to an engagement. Only the engagement's recruiter may
-   * submit candidates; the submission starts in the SUBMITTED stage.
+   * Builds an unsigned Stellar transaction for topping up an underfunded
+   * engagement's escrow. Idempotent via the supplied Idempotency-Key.
    */
-  async submitCandidate(
+  async createTopUpTransaction(
     engagementId: string,
-    input: SubmitCandidateInput,
-  ): Promise<CandidateSubmission> {
-    const engagement = await this.findOne(engagementId);
+    idempotencyKey?: string,
+  ): Promise<TopUpTransaction> {
+    if (idempotencyKey && this.topUpIdempotency.has(idempotencyKey)) {
+      return this.topUpIdempotency.get(idempotencyKey)!;
+    }
 
-    if ((engagement as any).recruiterId !== input.recruiterId) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'ENGAGEMENT_CANDIDATE_FORBIDDEN',
-        message: 'Only the engagement recruiter can submit candidates',
+    const engagement = await this.findOne(engagementId);
+    const shortfall = this.computeShortfall(engagement);
+
+    if (shortfall <= 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'ENGAGEMENT_NOT_UNDERFUNDED',
+        message: 'Engagement escrow is already fully funded',
       });
     }
 
-    const now = new Date();
-    const submission: CandidateSubmission = {
-      id: this.generateId(),
+    const memo = this.engagementMemo(engagement);
+    const token = (engagement as any).token ?? 'XLM';
+    const unsignedXdr = this.buildUnsignedTopUpXdr(
       engagementId,
-      recruiterId: input.recruiterId,
-      name: input.name,
-      resumeKey: input.resumeKey,
-      stage: 'SUBMITTED',
-      notes: input.notes ?? null,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    this.candidateSubmissions.set(submission.id, submission);
-
-    await this.recordCandidateAudit(engagementId, 'candidate.submitted', {
-      candidateId: submission.id,
-      recruiterId: submission.recruiterId,
-      name: submission.name,
-      stage: submission.stage,
-    });
-
-    return submission;
-  }
-
-  /**
-   * Moves a candidate through the pipeline. Only the engagement's company may
-   * change stages. Every change is audited and the recruiter is notified.
-   * Marking a candidate HIRED pre-fills the placed-candidate details.
-   */
-  async changeCandidateStage(
-    engagementId: string,
-    candidateId: string,
-    input: ChangeCandidateStageInput,
-  ): Promise<CandidateSubmission> {
-    const engagement = await this.findOne(engagementId);
-
-    if ((engagement as any).companyId !== input.companyId) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'ENGAGEMENT_CANDIDATE_FORBIDDEN',
-        message: 'Only the engagement company can change candidate stages',
-      });
-    }
-
-    if (!CANDIDATE_STAGES.includes(input.stage)) {
-      throw new ConflictException({
-        statusCode: 409,
-        error: 'ENGAGEMENT_CANDIDATE_INVALID_STAGE',
-        message: `Invalid candidate stage: ${input.stage}`,
-      });
-    }
-
-    const submission = this.candidateSubmissions.get(candidateId);
-    if (!submission || submission.engagementId !== engagementId) {
-      throw new NotFoundException(`Candidate ${candidateId} not found`);
-    }
-
-    const previousStage = submission.stage;
-    submission.stage = input.stage;
-    submission.updatedAt = new Date();
-    this.candidateSubmissions.set(submission.id, submission);
-
-    await this.recordCandidateAudit(engagementId, 'candidate.stage_changed', {
-      candidateId: submission.id,
-      from: previousStage,
-      to: submission.stage,
-    });
-
-    await this.notifyRecruiterOfStageChange(engagement, submission, previousStage);
-
-    if (submission.stage === 'HIRED') {
-      await this.prefillPlacedCandidate(engagement, submission);
-    }
-
-    return submission;
-  }
-
-  /**
-   * Lists candidate submissions for an engagement. Only engagement parties
-   * (the recruiter or the company) may read submissions.
-   */
-  async findCandidates(
-    engagementId: string,
-    requesterId: string,
-  ): Promise<CandidateSubmission[]> {
-    const engagement = await this.findOne(engagementId);
-
-    const isParty =
-      (engagement as any).recruiterId === requesterId ||
-      (engagement as any).companyId === requesterId;
-
-    if (!isParty) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'ENGAGEMENT_CANDIDATE_FORBIDDEN',
-        message: 'Only engagement parties can read candidate submissions',
-      });
-    }
-
-    return Array.from(this.candidateSubmissions.values()).filter(
-      (submission) => submission.engagementId === engagementId,
-    );
-  }
-
-  private async recordCandidateAudit(
-    engagementId: string,
-    action: string,
-    data: Record<string, any>,
-  ): Promise<void> {
-    const engagement = await this.engagementRepository.findOne({
-      where: { id: engagementId },
-    });
-    if (!engagement) {
-      return;
-    }
-    const auditLog: any[] = ((engagement as any).auditLog as any[]) ?? [];
-    auditLog.push({
-      id: this.generateId(),
-      action,
-      timestamp: new Date().toISOString(),
-      data,
-    });
-    (engagement as any).auditLog = auditLog;
-    await this.engagementRepository.save(engagement);
-  }
-
-  private async notifyRecruiterOfStageChange(
-    engagement: Engagement,
-    submission: CandidateSubmission,
-    previousStage: CandidateStage,
-  ): Promise<void> {
-    const notifications: any[] =
-      ((engagement as any).notifications as any[]) ?? [];
-    notifications.push({
-      id: this.generateId(),
-      recipientId: submission.recruiterId,
-      type: 'candidate.stage_changed',
-      timestamp: new Date().toISOString(),
-      data: {
-        engagementId: engagement.id,
-        candidateId: submission.id,
-        candidateName: submission.name,
-        from: previousStage,
-        to: submission.stage,
-      },
-    });
-    (engagement as any).notifications = notifications;
-    await this.engagementRepository.save(engagement);
-  }
-
-  private async prefillPlacedCandidate(
-    engagement: Engagement,
-    submission: CandidateSubmission,
-  ): Promise<void> {
-    (engagement as any).placedCandidate = {
-      candidateId: submission.id,
-      name: submission.name,
-      resumeKey: submission.resumeKey,
-      recruiterId: submission.recruiterId,
-    };
-    await this.engagementRepository.save(engagement);
-  }
-
-  private generateId(): string {
-    return (
-      (globalThis as any).crypto?.randomUUID?.() ??
-      `${Date.now()}-${Math.random().toString(36).slice(2)}`
-    );
-  }
-
-  async findAll(options: FindAllOptions = {}): Promise<Engagement[]> {
-    const { q, status, limit, offset } = options;
-
-    // No search term: preserve existing basic filtering/pagination behavior.
-    if (!q || !q.trim()) {
-      return this.engagementRepository.find({
-        where: status ? { status } : undefined,
-        relations: ['milestones'],
-        ...(limit !== undefined ? { take: limit } : {}),
-        ...(offset !== undefined ? { skip: offset } : {}),
-      });
-    }
-
-    // Ranked full-text search over the generated tsvector column
-    // (title + description + tags), backed by a GIN index.
-    const queryBuilder = this.engagementRepository
-      .createQueryBuilder('engagement')
-      .leftJoinAndSelect('engagement.milestones', 'milestone')
-      .where(
-        'engagement.search_vector @@ plainto_tsquery(\'english\', :q)',
-        { q: q.trim() },
-      )
-      .orderBy(
-        'ts_rank(engagement.search_vector, plainto_tsquery(\'english\', :q))',
-        'DESC',
-      )
-      .setParameter('q', q.trim());
-
-    if (status) {
-      queryBuilder.andWhere('engagement.status = :status', { status });
-    }
-
-    if (limit !== undefined) {
-      queryBuilder.take(limit);
-    }
-
-    if (offset !== undefined) {
-      queryBuilder.skip(offset);
-    }
-
-    return queryBuilder.getMany();
-  }
-
-  /**
-   * Streams a CSV export of the caller's company engagements, reusing the
-   * same list filters (q, status) as findAll. Scoped strictly to companyId
-   * so no cross-company rows can leak. Rows are streamed in batches to keep
-   * memory bounded for large sets.
-   */
-  async *exportCsv(options: ExportOptions): AsyncGenerator<string> {
-    const { q, status, companyId } = options;
-
-    const queryBuilder = this.engagementRepository
-      .createQueryBuilder('engagement')
-      .where('engagement.companyId = :companyId', { companyId });
-
-    if (q && q.trim()) {
-      queryBuilder.andWhere(
-        'engagement.search_vector @@ plainto_tsquery(\'english\', :q)',
-        { q: q.trim() },
-      );
-    }
-
-    if (status) {
-      queryBuilder.andWhere('engagement.status = :status', { status });
-    }
-
-    queryBuilder.orderBy('engagement.createdAt', 'DESC');
-
-    yield CSV_COLUMNS.join(',') + '\n';
-
-    const batchSize = 500;
-    let offset = 0;
-
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const rows = await queryBuilder
-        .clone()
-        .skip(offset)
-        .take(batchSize)
-        .getMany();
-
-      if (rows.length === 0) {
-        break;
-      }
-
-      for (const row of rows) {
-        yield (
-          CSV_COLUMNS.map((column) =>
-            escapeCsvValue((row as any)[column]),
-          ).join(',') + '\n'
-        );
-      }
-
-      if (rows.length < batchSize) {
-        break;
-      }
-
-      offset += batchSize;
-    }
-  }
-
-  /**
-   * Creates a recruiter counter-offer on an unfunded engagement. The proposal
-   * is appended to the engagement's proposal history and a notification is
-   * queued for the company.
-   */
-  async createProposal(
-    engagementId: string,
-    input: CreateProposalInput,
-  ): Promise<EngagementProposal> {
-    const engagement = await this.findOne(engagementId);
-    this.assertProposalsAllowed(engagement);
-    this.assertMilestonePercentages(input.milestones);
-
-    if (typeof input.proposedFee !== 'number' || input.proposedFee <= 0) {
-      throw new BadRequestException({
-        statusCode: 400,
-        error: 'ENGAGEMENT_PROPOSAL_INVALID_FEE',
-        message: 'Proposed fee must be a positive number',
-      });
-    }
-
-    const proposal: EngagementProposal = {
-      id: this.generateProposalId(),
-      engagementId,
-      proposedFee: input.proposedFee,
-      milestones: input.milestones.map((m) => ({
-        title: m.title,
-        percentage: m.percentage,
-      })),
-      status: 'pending',
-      createdBy: input.createdBy,
-      createdAt: new Date().toISOString(),
-      decidedBy: null,
-      decidedAt: null,
-    };
-
-    const history = this.getProposalHistory(engagement);
-    history.push(proposal);
-    (engagement as any).proposals = history;
-    await this.engagementRepository.save(engagement);
-
-    this.notifyProposal(engagement, proposal, 'created');
-
-    return proposal;
-  }
-
-  /**
-   * Company accepts a pending proposal. The draft engagement terms (fee and
-   * milestone split) are updated to match the accepted proposal.
-   */
-  async acceptProposal(
-    engagementId: string,
-    proposalId: string,
-    decidedBy: string,
-  ): Promise<EngagementProposal> {
-    const engagement = await this.findOne(engagementId);
-    this.assertProposalsAllowed(engagement);
-
-    const proposal = this.findPendingProposal(engagement, proposalId);
-
-    proposal.status = 'accepted';
-    proposal.decidedBy = decidedBy;
-    proposal.decidedAt = new Date().toISOString();
-
-    (engagement as any).amount = proposal.proposedFee;
-    (engagement as any).milestones = proposal.milestones.map((m) =>
-      this.milestoneRepository.create({
-        title: m.title,
-        percentage: m.percentage,
-        engagementId,
-      } as any),
-    );
-
-    await this.engagementRepository.save(engagement);
-    this.notifyProposal(engagement, proposal, 'accepted');
-
-    return proposal;
-  }
-
-  /**
-   * Company rejects a pending proposal. The engagement terms are unchanged and
-   * the proposal remains in history for audit.
-   */
-  async rejectProposal(
-    engagementId: string,
-    proposalId: string,
-    decidedBy: string,
-  ): Promise<EngagementProposal> {
-    const engagement = await this.findOne(engagementId);
-    this.assertProposalsAllowed(engagement);
-
-    const proposal = this.findPendingProposal(engagement, proposalId);
-
-    proposal.status = 'rejected';
-    proposal.decidedBy = decidedBy;
-    proposal.decidedAt = new Date().toISOString();
-
-    await this.engagementRepository.save(engagement);
-    this.notifyProposal(engagement, proposal, 'rejected');
-
-    return proposal;
-  }
-
-  getProposalHistory(engagement: Engagement): EngagementProposal[] {
-    const history = (engagement as any).proposals;
-    return Array.isArray(history) ? history : [];
-  }
-
-  private assertProposalsAllowed(engagement: Engagement): void {
-    const funded =
-      (engagement as any).fundedAt ||
-      (engagement as any).funded === true ||
-      engagement.status === EngagementStatus.FUNDED;
-
-    if (funded) {
-      throw new ConflictException({
-        statusCode: 409,
-        error: 'ENGAGEMENT_PROPOSAL_NOT_ALLOWED',
-        message: 'Proposals are only allowed while the engagement is unfunded',
-      });
-    }
-  }
-
-  private assertMilestonePercentages(
-    milestones: EngagementProposalMilestone[],
-  ): void {
-    if (!Array.isArray(milestones) || milestones.length === 0) {
-      throw new BadRequestException({
-        statusCode: 400,
-        error: 'ENGAGEMENT_PROPOSAL_INVALID_MILESTONES',
-        message: 'At least one milestone is required',
-      });
-    }
-
-    const total = milestones.reduce((sum, m) => sum + Number(m.percentage), 0);
-    if (Math.abs(total - 100) > 0.001) {
-      throw new BadRequestException({
-        statusCode: 400,
-        error: 'ENGAGEMENT_PROPOSAL_INVALID_MILESTONES',
-        message: 'Milestone percentages must sum to 100',
-      });
-    }
-  }
-
-  private findPendingProposal(
-    engagement: Engagement,
-    proposalId: string,
-  ): EngagementProposal {
-    const proposal = this.getProposalHistory(engagement).find(
-      (p) => p.id === proposalId,
-    );
-
-    if (!proposal) {
-      throw new NotFoundException(`Proposal ${proposalId} not found`);
-    }
-
-    if (proposal.status !== 'pending') {
-      throw new ConflictException({
-        statusCode: 409,
-        error: 'ENGAGEMENT_PROPOSAL_ALREADY_DECIDED',
-        message: `Proposal ${proposalId} has already been ${proposal.status}`,
-      });
-    }
-
-    return proposal;
-  }
-
-  private notifyProposal(
-    engagement: Engagement,
-    proposal: EngagementProposal,
-    event: 'created' | 'accepted' | 'rejected',
-  ): void {
-    // Notification dispatch is handled by the notifications module; emit a
-    // structured event so each proposal and decision triggers a notification.
-    (engagement as any).lastProposalNotification = {
-      event,
-      proposalId: proposal.id,
-      engagementId: proposal.engagementId,
-      at: new Date().toISOString(),
-    };
-  }
-
-  private generateProposalId(): string {
-    return `prop_${Date.now().toString(36)}${Math.random()
-      .toString(36)
-      .slice(2, 10)}`;
-  }
-
-  async findOne(id: string): Promise<Engagement> {
-    const engagement = await this.engagementRepository.findOne({
-      where: { id },
-      relations: ['milestones'],
-    });
-    if (!engagement) {
-      throw new NotFoundException(`Engagement 
-
-/* … truncated 8102 chars — edit only what you need near the top … */
+      shortfall,
+      token,
+      me
+
+/* … truncated 5045 chars — edit only what you need near the top … */
