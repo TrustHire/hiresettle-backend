@@ -31,6 +31,7 @@ import { InitiateTransferDto } from './dto/initiate-transfer.dto';
 import { UpdateProofSlaSettingsDto } from './dto/proof-sla-settings.dto';
 import { CompanyStatsQueryDto } from './dto/company-stats-query.dto';
 import { SetSpendingLimitDto } from './dto/spending-limit.dto';
+import { UpdateCompanyBrandingDto } from './dto/company-branding.dto';
 
 @ApiTags('companies')
 @Controller('companies')
@@ -198,5 +199,53 @@ export class CompaniesController {
     @Body() dto: SetSpendingLimitDto,
   ) {
     return this.companiesService.setMemberSpendingLimit(req.user.id, memberId, dto);
+  }
+
+  // ── Issue #620: company branding for notification emails ──────────────────
+
+  @Get('me/branding')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.COMPANY)
+  @ApiOperation({
+    summary: 'Get the email branding for your company (#620)',
+    description:
+      'Returns the company logo URL (presigned/CDN, never inlined) and optional accent colour. ' +
+      'Unset values fall back to the default HireSettle branding.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Branding settings',
+    schema: {
+      properties: {
+        logoUrl: { type: 'string', nullable: true },
+        accentColor: { type: 'string', nullable: true, example: '#1A2B3C' },
+        isDefault: { type: 'boolean' },
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  getBranding(@Request() req: any) {
+    return this.companiesService.getBranding(req.user.id);
+  }
+
+  @Put('me/branding')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, CompanyRoleGuard)
+  @Roles(UserRole.COMPANY)
+  @CompanyRoles(CompanyRole.OWNER)
+  @ApiOperation({
+    summary: 'Update the email branding for your company (#620)',
+    description:
+      'accentColor must be a 3- or 6-digit hex colour (e.g. #1A2B3C). logoUrl must be a ' +
+      'presigned or CDN URL; logo images are never inlined in emails. Send null to clear a field ' +
+      'and fall back to the default branding.',
+  })
+  @ApiResponse({ status: 200, description: 'Branding updated' })
+  @ApiResponse({ status: 400, description: 'Invalid hex colour or logo URL' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Caller is not the company OWNER' })
+  updateBranding(@Request() req: any, @Body() dto: UpdateCompanyBrandingDto) {
+    return this.companiesService.updateBranding(req.user.id, dto);
   }
 }

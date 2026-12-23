@@ -941,16 +941,22 @@ export class EngagementsService {
         ? await this.fetchUsdRate(engagement.tokenAddress)
         : null;
 
+      const newStatus = statusMap[onChain.status] ?? EngagementStatus.ACTIVE;
+
       await this.prisma.engagement.update({
         where: { id: engagementId },
         data: {
-          status: statusMap[onChain.status] ?? EngagementStatus.ACTIVE,
+          status: newStatus,
           releasedAmount,
           escrowBalance,
           fundingShortfall,
           ...(fundingRateUsd != null ? { fundingRateUsd, fundingRateAt: new Date() } : {}),
         },
       });
+
+      if (newStatus === EngagementStatus.COMPLETED && engagement.status !== EngagementStatus.COMPLETED) {
+        await this.sendSurveyNotifications(engagementId);
+      }
 
       if (fundingShortfall && !engagement.fundingShortfall) {
         const message =
@@ -991,13 +997,13 @@ export class EngagementsService {
     requestingUserId: string,
     reason?: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const current = await tx.engagement.findUniqueOrThrow({
         where: { id: engagementId },
         select: { status: true },
       });
 
-      const updated = await tx.engagement.update({
+      const result = await tx.engagement.update({
         where: { id: engagementId },
         data: { status: newStatus },
       });
@@ -1010,8 +1016,197 @@ export class EngagementsService {
         reason,
       });
 
-      return updated;
+      return result;
     });
+
+    if (newStatus === EngagementStatus.COMPLETED) {
+      await this.sendSurveyNotifications(engagementId);
+    }
+
+    return updated;
+  }
+
+  // ----------------------------------------------------------
+  // POST-ENGAGEMENT SATISFACTION SURVEY (#617)
+  // ----------------------------------------------------------
+
+  /**
+   * Sends an NPS-style survey notification to both parties when an engagement
+   * completes. Failures are logged and swallowed so completion is never blocked.
+   */
+  async sendSurveyNotifications(engagementId: string): Promise<void> {
+    try {
+      const engagement = await this.prisma.engagement.findUnique({
+        where: { id: engagementId },
+        select: { id: true, jobTitle: true, companyAddress: true, recruiterAddress: true },
+      });
+      if (!engagement) return;
+
+      const title = `How did "${engagement.jobTitle}" go?`;
+      const message =
+        `The engagement "${engagement.jobTitle}" (${engagementId}) has completed. ` +
+        `Please rate your satisfaction from 0 to 10.`;
+
+      const recipients = [engagement.companyAddress, engagement.recruiterAddress].filter(Boolean);
+      await Promise.allSettled(
+        recipients.map((address) =>
+          this.notifications.notifyUser(
+            address,
+            NotificationType.SURVEY_REQUEST,
+            title,
+            message,
+            { engagementId, surveyUrl: `/engagements/${engagementId}/survey` },
+          ),
+        ),
+      );
+    } catch (error) {
+      this.logger.error(`Failed to send survey notifications for ${engagementId}`, error?.message);
+    }
+  }
+
+  /**
+   * Records a post-engagement satisfaction response (score 0–10, optional comment).
+   * Only parties to the engagement may respond, and each user may respond once.
+   */
+  async submitSurvey(
+    engagementId: string,
+    user: { id: string; stellarAddress?: string; role: string },
+    dto: { score: number; comment?: string },
+  ) {
+    const engagement = await this.prisma.engagement.findUnique({
+      where: { id: engagementId },
+      select: { id: true, companyAddress: true, recruiterAddress: true, arbiterAddress: true },
+    });
+    if (!engagement) throw new NotFoundException(`Engagement ${engagementId} not found`);
+
+    if (user.role !== UserRole.ADMIN) {
+      const parties = [engagement.companyAddress, engagement.recruiterAddress];
+      if (!user.stellarAddress || !parties.includes(user.stellarAddress)) {
+        throw new ForbiddenException('Only parties to this engagement may submit a survey response');
+      }
+    }
+
+    const score = dto?.score;
+    if (typeof score !== 'number' || !Number.isInteger(score) || score < 0 || score > 10) {
+      throw new BadRequestException('score must be an integer between 0 and 10');
+    }
+
+    const existing = await this.prisma.engagementSurveyResponse.findUnique({
+      where: { engagementId_userId: { engagementId, userId: user.id } },
+    });
+    if (existing) {
+      throw new ConflictException('You have already submitted a survey response for this engagement');
+    }
+
+    const response = await this.prisma.engagementSurveyResponse.create({
+      data: {
+        engagementId,
+        userId: user.id,
+        score,
+        comment: dto.comment ?? null,
+      },
+    });
+
+    this.logger.log(`Survey response recorded for engagement ${engagementId} by user ${user.id}`);
+    return response;
+  }
+
+  /**
+   * Returns the caller's own survey response for an engagement. Responses are
+   * never exposed to the other party — only the respondent or an admin may read them.
+   */
+  async getSurveyResponse(
+    engagementId: string,
+    user: { id: string; role: string },
+  ) {
+    const response = await this.prisma.engagementSurveyResponse.findUnique({
+      where: { engagementId_userId: { engagementId, userId: user.id } },
+    });
+    if (!response) {
+      throw new NotFoundException('No survey response found for this engagement');
+    }
+    return response;
+  }
+
+  /**
+   * Computes Net Promoter Score over time for admins.
+   * Promoters: 9–10, Passives: 7–8, Detractors: 0–6.
+   * NPS = ((promoters - detractors) / total) * 100, rounded to 2 decimals.
+   */
+  async getNpsOverTime(options: { from?: string; to?: string; granularity?: 'day' | 'week' | 'month' } = {}) {
+    const { from, to, granularity = 'month' } = options;
+
+    const where: any = {};
+    if (from || to) {
+      where.createdAt = {};
+      if (from) where.createdAt.gte = new Date(from);
+      if (to) where.createdAt.lte = new Date(to);
+    }
+
+    const responses = await this.prisma.engagementSurveyResponse.findMany({
+      where,
+      select: { score: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const bucketKey = (date: Date): string => {
+      const d = new Date(date);
+      if (granularity === 'day') return d.toISOString().slice(0, 10);
+      if (granularity === 'week') {
+        const day = d.getUTCDay();
+        const diff = (day + 6) % 7; // Monday-based week start
+        d.setUTCDate(d.getUTCDate() - diff);
+        return d.toISOString().slice(0, 10);
+      }
+      return d.toISOString().slice(0, 7);
+    };
+
+    const buckets = new Map<string, { promoters: number; passives: number; detractors: number; total: number }>();
+    let promoters = 0;
+    let passives = 0;
+    let detractors = 0;
+
+    for (const r of responses) {
+      const key = bucketKey(r.createdAt);
+      const bucket = buckets.get(key) ?? { promoters: 0, passives: 0, detractors: 0, total: 0 };
+      bucket.total++;
+      if (r.score >= 9) {
+        bucket.promoters++;
+        promoters++;
+      } else if (r.score >= 7) {
+        bucket.passives++;
+        passives++;
+      } else {
+        bucket.detractors++;
+        detractors++;
+      }
+      buckets.set(key, bucket);
+    }
+
+    const computeNps = (p: number, d: number, total: number): number | null =>
+      total === 0 ? null : Math.round(((p - d) / total) * 10000) / 100;
+
+    const series = Array.from(buckets.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([period, b]) => ({
+        period,
+        total: b.total,
+        promoters: b.promoters,
+        passives: b.passives,
+        detractors: b.detractors,
+        nps: computeNps(b.promoters, b.detractors, b.total),
+      }));
+
+    const total = responses.length;
+    return {
+      granularity,
+      totalResponses: total,
+      promoters,
+      passives,
+      detractors,
+      nps: computeNps(promoters, detractors, total),
+      series,
+    };
   }
 
   // ----------------------------------------------------------
@@ -1398,6 +1593,10 @@ export class EngagementsService {
     this.logger.log(
       `Admin ${adminId} updated engagement ${engagementId} status from ${oldStatus} to ${newStatus}. Reason: ${reason}`,
     );
+
+    if (newStatus === EngagementStatus.COMPLETED && oldStatus !== EngagementStatus.COMPLETED) {
+      await this.sendSurveyNotifications(engagementId);
+    }
 
     return this.findOne(engagementId);
   }

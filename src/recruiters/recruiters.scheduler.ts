@@ -5,6 +5,9 @@ import { Repository } from 'typeorm';
 import { Engagement } from '../engagements/engagement.entity';
 import { Dispute } from '../disputes/dispute.entity';
 import { RecruiterStats } from './recruiter-stats.entity';
+import { RecruiterAlert } from './recruiter-alert.entity';
+import { RecruiterAlertMatch } from './recruiter-alert-match.entity';
+import { RecruiterAlertService } from './recruiter-alert.service';
 
 const MIN_DATA_POINTS = 3;
 
@@ -19,7 +22,73 @@ export class RecruitersScheduler {
     private readonly disputeRepository: Repository<Dispute>,
     @InjectRepository(RecruiterStats)
     private readonly recruiterStatsRepository: Repository<RecruiterStats>,
+    @InjectRepository(RecruiterAlert)
+    private readonly recruiterAlertRepository: Repository<RecruiterAlert>,
+    @InjectRepository(RecruiterAlertMatch)
+    private readonly recruiterAlertMatchRepository: Repository<RecruiterAlertMatch>,
+    private readonly recruiterAlertService: RecruiterAlertService,
   ) {}
+
+  @Cron(CronExpression.EVERY_DAY_AT_6AM)
+  async runRecruiterAlertDigests(): Promise<void> {
+    this.logger.log('Running saved recruiter alert digests');
+
+    const alerts = await this.recruiterAlertRepository.find({
+      where: { isActive: true },
+    });
+
+    let digestsSent = 0;
+
+    for (const alert of alerts) {
+      try {
+        const candidates = await this.recruiterAlertService.findMatchingRecruiters(
+          alert,
+        );
+
+        if (candidates.length === 0) {
+          continue;
+        }
+
+        const alreadyReported =
+          await this.recruiterAlertMatchRepository.find({
+            where: { alertId: alert.id },
+          });
+        const reportedIds = new Set(
+          alreadyReported.map((match) => match.recruiterId),
+        );
+
+        const newMatches = candidates.filter(
+          (recruiter) => !reportedIds.has(recruiter.id),
+        );
+
+        if (newMatches.length === 0) {
+          continue;
+        }
+
+        await this.recruiterAlertMatchRepository.save(
+          newMatches.map((recruiter) =>
+            this.recruiterAlertMatchRepository.create({
+              alertId: alert.id,
+              recruiterId: recruiter.id,
+            }),
+          ),
+        );
+
+        await this.recruiterAlertService.sendDigest(alert, newMatches);
+        digestsSent += 1;
+      } catch (error) {
+        this.logger.error(
+          `Failed to process recruiter alert ${alert.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    this.logger.log(
+      `Processed ${alerts.length} recruiter alerts, sent ${digestsSent} digests`,
+    );
+  }
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
   async recomputeResponseTimeMetrics(): Promise<void> {

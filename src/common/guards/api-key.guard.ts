@@ -24,13 +24,29 @@ export class ApiKeyGuard implements CanActivate {
       throw new UnauthorizedException('API key required');
     }
 
+    let apiKey: any;
     try {
-      request.user = await this.apiKeys.authenticate(rawKey);
-      return true;
+      apiKey = await this.apiKeys.authenticate(rawKey);
     } catch (err) {
       throw new UnauthorizedException(
         err instanceof Error ? err.message : 'Invalid API key',
       );
     }
+
+    const expiresAt = apiKey?.expiresAt ?? null;
+    if (expiresAt !== null && expiresAt !== undefined) {
+      const expiry = expiresAt instanceof Date ? expiresAt : new Date(expiresAt);
+      if (!Number.isNaN(expiry.getTime()) && expiry.getTime() <= Date.now()) {
+        throw new UnauthorizedException({
+          statusCode: 401,
+          error: 'Unauthorized',
+          code: 'API_KEY_EXPIRED',
+          message: 'API key has expired',
+        });
+      }
+    }
+
+    request.user = apiKey;
+    return true;
   }
 }

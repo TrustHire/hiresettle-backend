@@ -1,8 +1,9 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { ApiKeysService } from './api-keys.service';
+import { ExtendApiKeyDto } from './dto/extend-api-key.dto';
 import { UpdateApiKeyLimitsDto } from './dto/update-api-key-limits.dto';
 
 /** Owner-facing API key endpoints. Admin equivalents live under /admin/api-keys. */
@@ -43,5 +44,23 @@ export class ApiKeysController {
     @Body() dto: UpdateApiKeyLimitsDto,
   ) {
     return this.apiKeys.updateLimits(id, dto, userId);
+  }
+
+  @Post(':id/extend')
+  @ApiOperation({
+    summary: 'Extend the expiry date of one of my API keys',
+    description:
+      'Owners can move expiresAt into the future, subject to the configured maximum lifetime for new keys.',
+  })
+  @ApiParam({ name: 'id', description: 'API key ID' })
+  @ApiResponse({ status: 201, description: 'Updated key with the new expiry date' })
+  @ApiResponse({ status: 400, description: 'Expiry date in the past or beyond the maximum lifetime' })
+  @ApiResponse({ status: 403, description: 'Not your API key' })
+  extend(
+    @CurrentUser('id') userId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ExtendApiKeyDto,
+  ) {
+    return this.apiKeys.extend(id, dto, userId);
   }
 }

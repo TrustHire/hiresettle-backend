@@ -475,6 +475,105 @@ export class NotificationsService {
     return this.sendEmail(to, subject, message, type, data, locale);
   }
 
+  /**
+   * Normalise optional company branding for email templates (#620).
+   * Returns undefined when no branding is supplied so templates fall back to
+   * the default HireSettle branding. Accent colours are validated as hex.
+   */
+  private resolveBranding(
+    data?: Record<string, any>,
+  ): { logoUrl?: string; accentColor?: string } | undefined {
+    const raw = data?.branding ?? data?.companyBranding;
+    if (!raw || typeof raw !== "object") return undefined;
+
+    const logoUrl =
+      typeof raw.logoUrl === "string" && /^https?:\/\//i.test(raw.logoUrl)
+        ? raw.logoUrl
+        : undefined;
+    const accentColor =
+      typeof raw.accentColor === "string" &&
+      /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(raw.accentColor)
+        ? raw.accentColor
+        : undefined;
+
+    if (!logoUrl && !accentColor) return undefined;
+    return { logoUrl, accentColor };
+  }
+
+  /**
+   * Send the post-engagement satisfaction survey request to both parties (#617).
+   */
+  async sendSurveyRequest(
+    engagementId: string,
+    parties: { userId: string; role: "company" | "recruiter" }[],
+  ) {
+    const results = [];
+    for (const party of parties) {
+      const notification = await this.notifyUserById(
+        party.userId,
+        NotificationType.SURVEY_REQUEST,
+        "How did your engagement go?",
+        "Your engagement has completed. Share quick feedback to help improve HireSettle.",
+        {
+          engagementId,
+          role: party.role,
+          ctaLink: `/engagements/${engagementId}/survey`,
+        },
+      );
+      results.push(notification);
+    }
+    return results;
+  }
+
+  /**
+   * Send a recruiter search alert digest with newly matching recruiters (#618).
+   */
+  async sendRecruiterAlertDigest(
+    userId: string,
+    alertId: string,
+    alertName: string,
+    matches: { recruiterId: string; name?: string }[],
+  ) {
+    if (!matches.length) return undefined;
+    return this.notifyUserById(
+      userId,
+      NotificationType.RECRUITER_ALERT_MATCHES,
+      `New recruiters matching "${alertName}"`,
+      `${matches.length} new recruiter${matches.length === 1 ? "" : "s"} match your saved search.`,
+      {
+        alertId,
+        matchCount: matches.length,
+        matches,
+        ctaLink: `/recruiters/alerts/${alertId}`,
+      },
+    );
+  }
+
+  /**
+   * Send an API key expiry reminder to the key owner (#619).
+   */
+  async sendApiKeyExpiryReminder(
+    userId: string,
+    apiKeyId: string,
+    keyName: string,
+    expiresAt: Date,
+    daysRemaining: number,
+  ) {
+    return this.notifyUserById(
+      userId,
+      NotificationType.API_KEY_EXPIRING,
+      `API key "${keyName}" expires in ${daysRemaining} day${daysRemaining === 1 ? "" : "s"}`,
+      `Your API key "${keyName}" expires on ${expiresAt.toISOString()}. Extend it to avoid interruptions.`,
+      {
+        apiKeyId,
+        keyName,
+        expiresAt: expiresAt.toISOString(),
+        daysRemaining,
+        ctaLink: `/settings/api-keys/${apiKeyId}/extend`,
+      },
+    );
+  }
+
   async markEmailSent(notificationId: string) {
     await this.prisma.notification.update({
       where: { id: notificationId },
@@ -503,13 +602,22 @@ export class NotificationsService {
       ENGAGEMENT_CANCELLED: "❌",
       ENGAGEMENT_CREATED: "🎉", // Added for completeness
       STELLAR_BALANCE_LOW: "⚠️",
+      ENGAGEMENT_COMPLETED: "🏁",
+      SURVEY_REQUEST: "📝",
+      RECRUITER_ALERT_MATCHES: "🔔",
+      API_KEY_EXPIRING: "🔑",
     };
+
+    // Company branding (#620): engagement-related emails may carry a company
+    // logo (presigned/CDN URL, never inlined) and an optional accent colour.
+    const branding = this.resolveBranding(data);
 
     const html = this.emailTemplates.render(type.toLowerCase(), locale, {
       subject: `HireSettle — ${subject}`,
       message,
       ctaLink: data?.ctaLink,
       year: new Date().getFullYear(),
+      ...(branding ? { branding } : {}),
       // Pass all data properties to the template context
       ...data,
     });
