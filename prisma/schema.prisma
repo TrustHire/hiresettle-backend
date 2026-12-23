@@ -297,6 +297,9 @@ model User {
   milestoneApprovals   MilestoneApproval[]
   recruiterReviews     RecruiterReview[]        @relation("RecruiterReviews")
   reviewerReviews      RecruiterReview[]        @relation("ReviewerReviews")
+  companyReviews       CompanyReview[]          @relation("CompanyReviews")
+  companyReviewReplies CompanyReview[]          @relation("CompanyReviewReplies")
+  companyReviewRepliers CompanyReview[]         @relation("CompanyReviewRepliers")
   portfolioEntries     RecruiterPortfolioEntry[] @relation("RecruiterPortfolio")
   kycDocuments         KycDocument[]
   teamInvites          TeamInvite[]             @relation("TeamInvites")
@@ -442,6 +445,7 @@ model Engagement {
   comments        EngagementComment[]
   watchers        EngagementWatcher[]
   review          RecruiterReview?
+  companyReview   CompanyReview?
   disputes        Dispute[]
   arbiterRecusals ArbiterRecusal[]
   attachments     EngagementAttachment[]
@@ -535,6 +539,36 @@ model RecruiterReview {
   @@index([recruiterId])
   @@index([reviewerId])
   @@map("recruiter_reviews")
+}
+
+// Recruiter feedback on a company after an engagement completes (#616).
+// One review per engagement (enforced by @@unique on engagementId).
+// Companies may post a single public reply; admins can hide abusive reviews.
+model CompanyReview {
+  id           String    @id @default(uuid())
+  engagementId String    @unique
+  companyId    String
+  recruiterId  String    // recruiter who left the review
+  rating       Int       // 1-5
+  comment      String?
+  replyBody    String?   // company's single public reply
+  repliedAt    DateTime?
+  repliedById  String?   // company user who posted the reply
+  hidden       Boolean   @default(false) // set by admins to hide abusive reviews
+  hiddenAt     DateTime?
+  hiddenById   String?   // admin userId who hid the review
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  engagement Engagement @relation(fields: [engagementId], references: [id])
+  company    User       @relation("CompanyReviews", fields: [companyId], references: [id])
+  recruiter  User       @relation("CompanyReviewReplies", fields: [recruiterId], references: [id])
+  replier    User?      @relation("CompanyReviewRepliers", fields: [repliedById], references: [id])
+
+  @@index([companyId])
+  @@index([recruiterId])
+  @@index([hidden])
+  @@map("company_reviews")
 }
 
 // Identity verification documents uploaded by recruiters for KYC review.
