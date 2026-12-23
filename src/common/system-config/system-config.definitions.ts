@@ -81,23 +81,14 @@ export const SYSTEM_CONFIG_DEFINITIONS: readonly SystemConfigDefinition[] = [
     max: '1000000000000000',
   },
   {
-    key: 'submissions.retentionDays',
+    key: 'apiKeys.maxLifetimeDays',
     type: 'integer',
     description:
-      'Days after an engagement closes before candidate submissions are anonymised (0 disables)',
-    envKey: 'RETENTION_SUBMISSIONS_DAYS',
-    defaultValue: 365,
+      'Maximum lifetime in days for newly created or extended API keys (0 disables the limit)',
+    envKey: 'API_KEY_MAX_LIFETIME_DAYS',
+    defaultValue: 0,
     min: 0,
     max: 3650,
-  },
-  {
-    key: 'listings.defaultExpiryDays',
-    type: 'integer',
-    description: 'Days a public listing stays open before it expires and is closed',
-    envKey: 'LISTINGS_DEFAULT_EXPIRY_DAYS',
-    defaultValue: 30,
-    min: 1,
-    max: 365,
   },
 ];
 

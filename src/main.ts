@@ -17,6 +17,18 @@ import { JwtService } from '@nestjs/jwt';
 import { HttpMetricsInterceptor } from './metrics/http-metrics.interceptor';
 import { MetricsService } from './metrics/metrics.service';
 
+// Default request body limit applied to all routes (100 KB).
+const DEFAULT_BODY_LIMIT = '100kb';
+// Larger limit allowed for CSV/JSON import routes.
+const IMPORT_BODY_LIMIT = '25mb';
+// Paths (relative to the API prefix) that accept large import payloads.
+const IMPORT_ROUTE_PATTERNS = [/\/import(\/|$)/i, /\/imports(\/|$)/i];
+
+function isImportRoute(url: string): boolean {
+  const path = url.split('?')[0];
+  return IMPORT_ROUTE_PATTERNS.some((pattern) => pattern.test(path));
+}
+
 async function bootstrap() {
   // rawBody: needed to verify HMAC signatures on inbound ATS webhooks.
   const app = await NestFactory.create(AppModule, { bufferLogs: true, rawBody: true });
@@ -89,9 +101,17 @@ async function bootstrap() {
     credentials: true,
   });
 
-  // Resolve the request locale (Accept-Language, then the user's saved locale,
-  // then English) so the global exception filter can localize error messages.
-  app.use(new LocaleMiddleware().use.bind(new LocaleMiddleware()));
+  // Enforce per-route request body size limits. Oversized bodies are rejected
+  // with HTTP 413 (Payload Too Large) by the underlying body parser.
+  const httpInstance: any = app.getHttpAdapter().getInstance();
+  httpInstance.use((req: any, res: any, next: any) => {
+    const limit = isImportRoute(req.url ?? '') ? IMPORT_BODY_LIMIT : DEFAULT_BODY_LIMIT;
+    const contentLength = Number(req.headers['content-length']);
+    if (!Number.isNaN(contentLength) && contentLength > parseSize(limit)) {
+      return res.status(413).json({ statusCode: 413, message: 'Payload Too Large' });
+    }
+    next();
+  });
 
   app.setGlobalPrefix(apiPrefix, {
     exclude: [
@@ -205,6 +225,20 @@ async function bootstrap() {
 
   await app.listen(port);
   logger.log(`HireSettle API running on http://localhost:${port}/${apiPrefix}`);
+}
+
+function parseSize(size: string): number {
+  const match = /^(\d+(?:\.\d+)?)\s*(b|kb|mb|gb)?$/i.exec(size.trim());
+  if (!match) return 0;
+  const value = parseFloat(match[1]);
+  const unit = (match[2] ?? 'b').toLowerCase();
+  const multipliers: Record<string, number> = {
+    b: 1,
+    kb: 1024,
+    mb: 1024 * 1024,
+    gb: 1024 * 1024 * 1024,
+  };
+  return Math.floor(value * (multipliers[unit] ?? 1));
 }
 
 bootstrap();

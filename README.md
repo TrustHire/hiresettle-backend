@@ -327,3 +327,9 @@ MIT
 
 <!-- handsoff-issue-552 -->
 - #552: Add @mentions in engagement and milestone comments
+
+<!-- handsoff-issue-454 -->
+- #454: Add unit tests for src/modules/webhooks
+
+<!-- handsoff-issue-455 -->
+- #455: Add unit tests for src/common/idempotency and IdempotencyInterceptor

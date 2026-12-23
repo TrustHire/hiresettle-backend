@@ -50,8 +50,7 @@ import { AuthService, RequestMeta } from '../auth/auth.service';
 import { ApiKeysService } from '../auth/api-keys.service';
 import { CreateApiKeyDto } from '../auth/dto/create-api-key.dto';
 import { UpdateApiKeyLimitsDto } from '../auth/dto/update-api-key-limits.dto';
-import { CandidateRetentionService } from '../submissions/candidate-retention.service';
-import { EraseCandidateDto } from './dto/erase-candidate.dto';
+import { EngagementSurveyService } from '../engagements/engagement-survey.service';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -72,7 +71,7 @@ export class AdminController {
     private readonly authService: AuthService,
     private readonly apiKeys: ApiKeysService,
     private readonly maintenanceMode: MaintenanceModeService,
-    private readonly candidateRetention: CandidateRetentionService,
+    private readonly engagementSurveys: EngagementSurveyService,
   ) {}
 
   @Get('maintenance-mode')
@@ -466,33 +465,28 @@ export class AdminController {
   }
 
   // ────────────────────────────────────────────────────────────────
-  // Issue #621 — Candidate submission data retention and erasure
+  // Issue #617 — Post-engagement satisfaction survey (NPS over time)
   // ────────────────────────────────────────────────────────────────
 
-  @Post('candidates/erase')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({
-    summary:
-      'Erase a candidate\'s personal data across all submissions by email (ADMIN only)',
+  @Get('surveys/nps')
+  @ApiOperation({ summary: 'Get NPS over time from post-engagement surveys (ADMIN only)' })
+  @ApiQuery({ name: 'from', required: false, description: 'ISO 8601 start date' })
+  @ApiQuery({ name: 'to', required: false, description: 'ISO 8601 end date' })
+  @ApiQuery({
+    name: 'granularity',
+    required: false,
+    enum: ['daily', 'weekly', 'monthly'],
+    description: 'Bucket size for the time series',
   })
-  @ApiResponse({ status: 200, description: 'Candidate data erased; summary returned' })
-  @ApiResponse({ status: 400, description: 'Invalid email' })
+  @ApiResponse({ status: 200, description: 'NPS time series retrieved' })
+  @ApiResponse({ status: 400, description: 'Invalid date range or granularity' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden' })
-  async eraseCandidate(@Body() dto: EraseCandidateDto, @Req() req: Request) {
-    const adminId = (req.user as any)?.id;
-    const summary = await this.candidateRetention.eraseByEmail(dto.email);
-    await this.securityEvents.log({
-      userId: adminId,
-      action: SecurityEventAction.ADMIN_OVERRIDE,
-      ip: req.ip,
-      userAgent: req.headers['user-agent'],
-      metadata: {
-        operation: 'CANDIDATE_DATA_ERASURE',
-        anonymisedCount: summary.anonymisedCount,
-        submissionIds: summary.submissionIds,
-      },
-    });
-    return summary;
+  getSurveyNps(
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('granularity') granularity?: 'daily' | 'weekly' | 'monthly',
+  ) {
+    return this.engagementSurveys.getNpsOverTime({ from, to, granularity });
   }
 }

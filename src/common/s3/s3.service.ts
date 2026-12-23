@@ -53,6 +53,18 @@ export class S3Service {
     return await getSignedUrl(this.s3, command, { expiresIn: expiresIn ?? this.defaultPresignedUrlExpiry });
   }
 
+  /**
+   * Returns a presigned GET URL for a company logo stored in S3.
+   * Logos are always referenced by URL in emails (never inlined as data URIs).
+   * Returns null when no logo key is configured.
+   */
+  async getPresignedLogoUrl(logoKey: string | null | undefined, expiresIn?: number): Promise<string | null> {
+    if (!logoKey) {
+      return null;
+    }
+    return this.getPresignedUrl(logoKey, expiresIn);
+  }
+
   async getPresignedUploadUrl(key: string, contentType: string, expiresIn?: number): Promise<string> {
     const command = new PutObjectCommand({
       Bucket: this.bucket,

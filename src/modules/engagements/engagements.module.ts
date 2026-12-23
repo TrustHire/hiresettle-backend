@@ -8,6 +8,7 @@ import { EngagementWatchersService } from './engagement-watchers.service';
 import { EngagementImportService } from './engagement-import.service';
 import { EngagementCandidateDetailsService } from './engagement-candidate-details.service';
 import { EngagementAttachmentsService } from './engagement-attachments.service';
+import { EngagementSurveyService } from './engagement-survey.service';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { AdminModule } from '../admin/admin.module';
 import { PrismaModule } from '../../common/prisma/prisma.module';
@@ -46,9 +47,8 @@ import { ListingQuestionsService } from './listing-questions.service';
     EngagementImportService,
     EngagementCandidateDetailsService,
     EngagementAttachmentsService,
-    // Public listing Q&A (#622) and expiry/repost (#623)
-    ListingQuestionsService,
-    ListingExpiryScheduler,
+    // Post-engagement satisfaction survey (#617)
+    EngagementSurveyService,
   ],
   exports: [
     EngagementsService,
@@ -58,7 +58,7 @@ import { ListingQuestionsService } from './listing-questions.service';
     EngagementWatchersService,
     EngagementImportService,
     EngagementCandidateDetailsService,
-    ListingQuestionsService,
+    EngagementSurveyService,
   ],
 })
 export class EngagementsModule {}

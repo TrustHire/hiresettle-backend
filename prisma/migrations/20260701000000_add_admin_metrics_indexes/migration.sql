@@ -19,6 +19,10 @@ CREATE INDEX IF NOT EXISTS "milestones_status_engagement_id_idx" ON "milestones"
 -- Index for users role queries (admin metrics)
 CREATE INDEX IF NOT EXISTS "users_role_deactivated_at_idx" ON "users"("role", "deactivatedAt");
 
+-- Track terms of service and privacy policy acceptance per user
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "termsVersion" TEXT;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "acceptedAt" TIMESTAMP(3);
+
 -- Add comment for documentation
 COMMENT ON INDEX "engagements_status_idx" IS 'Admin metrics: count engagements by status';
 COMMENT ON INDEX "engagements_companyAddress_idx" IS 'Common query: filter by company';
