@@ -140,6 +140,59 @@ export class NotificationsService {
     }
   }
 
+  /**
+   * #622: Notify the recruiter who asked a listing question that the company
+   * has answered it. The asker is the only recipient; other recruiters never
+   * learn who asked.
+   */
+  async notifyListingQuestionAnswered(
+    askerUserId: string,
+    listingId: string,
+    questionId: string,
+    listingTitle?: string,
+  ) {
+    const title = "Your question was answered";
+    const message = listingTitle
+      ? `The company answered your question on "${listingTitle}".`
+      : "The company answered your question on a listing you asked about.";
+    return this.notifyUserById(
+      askerUserId,
+      NotificationType.LISTING_QUESTION_ANSWERED,
+      title,
+      message,
+      {
+        listingId,
+        questionId,
+        ctaLink: `/listings/${listingId}#question-${questionId}`,
+      },
+    );
+  }
+
+  /**
+   * #623: Notify the owning company that their listing has expired and is no
+   * longer accepting applications.
+   */
+  async notifyListingExpired(
+    companyUserId: string,
+    listingId: string,
+    listingTitle?: string,
+  ) {
+    const title = "Your listing has expired";
+    const message = listingTitle
+      ? `"${listingTitle}" has expired and is no longer visible in search. Repost it to reopen.`
+      : "Your listing has expired and is no longer visible in search. Repost it to reopen.";
+    return this.notifyUserById(
+      companyUserId,
+      NotificationType.LISTING_EXPIRED,
+      title,
+      message,
+      {
+        listingId,
+        ctaLink: `/listings/${listingId}/repost`,
+      },
+    );
+  }
+
   async notifyUserById(
     userId: string,
     type: NotificationType,

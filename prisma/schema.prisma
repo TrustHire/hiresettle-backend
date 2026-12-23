@@ -454,6 +454,7 @@ model Engagement {
   @@index([archivedAt])
   @@index([targetStartDate])
   @@index([costCenterId])
+  @@index([status, updatedAt])
   @@map("engagements")
 }
 

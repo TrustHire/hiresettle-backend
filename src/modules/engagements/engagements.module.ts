@@ -19,6 +19,9 @@ import { IdempotencyInterceptor } from '../../common/interceptors/idempotency.in
 import { AuthModule } from '../auth/auth.module';
 import { ExchangeRatesModule } from '../../common/exchange-rates/exchange-rates.module';
 import { S3Module } from '../../common/s3/s3.module';
+import { DistributedLockModule } from '../../common/distributed-lock/distributed-lock.module';
+import { ListingExpiryScheduler } from './listing-expiry.scheduler';
+import { ListingQuestionsService } from './listing-questions.service';
 
 @Module({
   imports: [
@@ -29,6 +32,7 @@ import { S3Module } from '../../common/s3/s3.module';
     AuthModule,
     ExchangeRatesModule,
     S3Module,
+    DistributedLockModule,
     MulterModule.register({ limits: { fileSize: 5 * 1024 * 1024 } }), // max 5 MB CSV
   ],
   controllers: [EngagementsController],

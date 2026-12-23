@@ -182,6 +182,116 @@ export class EngagementsController {
     return this.engagementsService.findOne(id, user.id);
   }
 
+  // ----------------------------------------------------------
+  // PUBLIC LISTING Q&A (#622)
+  // ----------------------------------------------------------
+
+  /**
+   * POST /api/v1/engagements/:id/questions
+   * Ask a question on a public listing (RECRUITER only).
+   * The asker is anonymous to other recruiters.
+   */
+  @Post(':id/questions')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.RECRUITER)
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_WRITE)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({ summary: 'Ask a question on a public listing (RECRUITER only) (#622)' })
+  @ApiParam({ name: 'id', description: 'Listing ID' })
+  @ApiResponse({ status: 201, description: 'Question created' })
+  @ApiResponse({ status: 400, description: 'Validation failed' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Listing not found' })
+  @ApiResponse({ status: 410, description: 'Listing has expired' })
+  askListingQuestion(
+    @Param('id') id: string,
+    @Body() dto: CreateListingQuestionDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.engagementsService.askListingQuestion(id, user, dto);
+  }
+
+  /**
+   * POST /api/v1/engagements/:id/questions/:qid/answer
+   * Answer a question on a public listing (COMPANY only).
+   * Notifies the asker that their question was answered.
+   */
+  @Post(':id/questions/:qid/answer')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.COMPANY)
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_WRITE)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Answer a question on a public listing (COMPANY only) (#622)' })
+  @ApiParam({ name: 'id', description: 'Listing ID' })
+  @ApiParam({ name: 'qid', description: 'Question ID' })
+  @ApiResponse({ status: 200, description: 'Question answered' })
+  @ApiResponse({ status: 400, description: 'Validation failed' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Listing or question not found' })
+  answerListingQuestion(
+    @Param('id') id: string,
+    @Param('qid') qid: string,
+    @Body() dto: AnswerListingQuestionDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.engagementsService.answerListingQuestion(id, qid, user, dto);
+  }
+
+  /**
+   * POST /api/v1/engagements/:id/questions/:qid/hide
+   * Hide a question from public listing views (COMPANY only).
+   */
+  @Post(':id/questions/:qid/hide')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.COMPANY)
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_WRITE)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Hide a question on a public listing (COMPANY only) (#622)' })
+  @ApiParam({ name: 'id', description: 'Listing ID' })
+  @ApiParam({ name: 'qid', description: 'Question ID' })
+  @ApiResponse({ status: 200, description: 'Question hidden' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Listing or question not found' })
+  hideListingQuestion(
+    @Param('id') id: string,
+    @Param('qid') qid: string,
+    @CurrentUser() user: User,
+  ) {
+    return this.engagementsService.hideListingQuestion(id, qid, user);
+  }
+
+  // ----------------------------------------------------------
+  // LISTING EXPIRY & REPOST (#623)
+  // ----------------------------------------------------------
+
+  /**
+   * POST /api/v1/engagements/:id/repost
+   * Reopen an expired listing with a new expiry (COMPANY only).
+   */
+  @Post(':id/repost')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.COMPANY)
+  @RequireScopes(ApiKeyScope.ENGAGEMENTS_WRITE)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Repost an expired listing with a new expiry (COMPANY only) (#623)' })
+  @ApiParam({ name: 'id', description: 'Listing ID' })
+  @ApiResponse({ status: 200, description: 'Listing reposted with a new expiry' })
+  @ApiResponse({ status: 400, description: 'Validation failed' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Listing not found' })
+  @ApiResponse({ status: 409, description: 'Listing is not expired' })
+  repostListing(
+    @Param('id') id: string,
+    @Body() dto: RepostListingDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.engagementsService.repostListing(id, user, dto);
+  }
+
   @Get(':id/summary')
   @RequireScopes(ApiKeyScope.ENGAGEMENTS_READ)
   @ApiOperation({ summary: 'Get aggregated engagement summary' })

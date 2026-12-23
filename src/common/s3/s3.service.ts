@@ -213,14 +213,39 @@ export class S3Service {
 
   /**
    * Delete a single object from S3.
+   * Missing objects are tolerated (logged and ignored) so batch deletion
+   * flows such as retention anonymisation and candidate erasure do not fail.
    */
   async deleteObject(key: string): Promise<void> {
+    if (!key) {
+      return;
+    }
     const command = new DeleteObjectCommand({
       Bucket: this.bucket,
       Key: key,
     });
-    await this.s3.send(command);
-    this.logger.debug(`Deleted S3 object: ${key}`);
+    try {
+      await this.s3.send(command);
+      this.logger.debug(`Deleted S3 object: ${key}`);
+    } catch (error) {
+      const name = (error as any)?.name;
+      if (name === 'NotFound' || name === 'NoSuchKey') {
+        this.logger.debug(`S3 object already absent, skipping delete: ${key}`);
+        return;
+      }
+      this.logger.warn(`Failed to delete S3 object ${key}: ${(error as Error)?.message ?? error}`);
+    }
+  }
+
+  /**
+   * Delete a list of objects from S3, tolerating missing objects and individual failures.
+   * Returns the keys that were attempted (never throws for missing objects).
+   */
+  async deleteObjects(keys: string[]): Promise<void> {
+    const uniqueKeys = Array.from(new Set((keys ?? []).filter((k) => !!k)));
+    for (const key of uniqueKeys) {
+      await this.deleteObject(key);
+    }
   }
 
   /**
