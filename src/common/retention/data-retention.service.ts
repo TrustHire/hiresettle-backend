@@ -3,6 +3,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { DistributedLockService } from '../lock/distributed-lock.service';
+import { S3Service } from '../s3/s3.service';
 
 // ---------------------------------------------------------------------------
 // Per-category retention configuration
@@ -18,9 +19,15 @@ import { DistributedLockService } from '../lock/distributed-lock.service';
  *   RETENTION_IDEMPOTENCY_KEYS_DAYS     — expired idempotency_keys rows (0 = use expiresAt)
  *   RETENTION_REFRESH_TOKENS_DAYS       — consumed/revoked/expired refresh_tokens rows (30)
  *   RETENTION_DATA_DELETION_REQS_DAYS   — processed data_deletion_requests rows (365)
+ *   RETENTION_SUBMISSIONS_DAYS          — candidate submissions on closed engagements (365)
  *
  * A value of 0 for RETENTION_IDEMPOTENCY_KEYS_DAYS is special: it uses the
  * per-row expiresAt field instead of a fixed window (the correct behaviour).
+ *
+ * Submissions are not deleted: they are anonymised in place (candidate name,
+ * email, phone and resume fields are cleared, the resume object is removed
+ * from S3 and anonymisedAt is stamped) so that stage/status history is kept
+ * for statistics.
  */
 
 export interface RetentionSummary {
@@ -49,6 +56,7 @@ export class DataRetentionService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly lock: DistributedLockService,
+    private readonly s3: S3Service,
   ) {}
 
   // -------------------------------------------------------------------------
@@ -108,6 +116,7 @@ export class DataRetentionService {
       ['idempotency_keys', () => this.purgeExpiredIdempotencyKeys()],
       ['refresh_tokens', () => this.purgeStaleRefreshTokens()],
       ['data_deletion_requests', () => this.purgeProcessedDeletionRequests()],
+      ['submissions', () => this.anonymiseExpiredSubmissions()],
     ];
 
     for (const [name, runner] of runners) {
@@ -261,6 +270,65 @@ export class DataRetentionService {
       },
     });
     return count;
+  }
+
+  /**
+   * Anonymise candidate submissions on closed engagements older than
+   * RETENTION_SUBMISSIONS_DAYS.
+   *
+   * Default: 365 days. Only submissions whose engagement is closed and whose
+   * anonymisedAt is still null are processed. Candidate name, email, phone and
+   * resume fields are cleared, the stored resume object is deleted from S3 and
+   * anonymisedAt is set. Stage/status history is left untouched so statistics
+   * remain valid.
+   *
+   * Returns the number of submissions anonymised. Set to -1 to disable.
+   */
+  async anonymiseExpiredSubmissions(): Promise<number> {
+    const days = this.config.get<number>('RETENTION_SUBMISSIONS_DAYS', 365);
+    if (days === DISABLED) return DISABLED;
+
+    const cutoff = this.daysAgo(days);
+
+    const submissions = await this.prisma.candidateSubmission.findMany({
+      where: {
+        anonymisedAt: null,
+        createdAt: { lt: cutoff },
+        engagement: { status: 'CLOSED' },
+      },
+      select: {
+        id: true,
+        resumeKey: true,
+      },
+    });
+
+    let anonymised = 0;
+    for (const submission of submissions) {
+      try {
+        if (submission.resumeKey) {
+          await this.s3.deleteObject(submission.resumeKey);
+        }
+        await this.prisma.candidateSubmission.update({
+          where: { id: submission.id },
+          data: {
+            candidateName: null,
+            candidateEmail: null,
+            candidatePhone: null,
+            resumeKey: null,
+            resumeUrl: null,
+            anonymisedAt: new Date(),
+          },
+        });
+        anonymised += 1;
+      } catch (err) {
+        this.logger.error(
+          `Failed to anonymise candidate submission ${submission.id}`,
+          err,
+        );
+      }
+    }
+
+    return anonymised;
   }
 
   // -------------------------------------------------------------------------

@@ -31,11 +31,7 @@ import { InitiateTransferDto } from './dto/initiate-transfer.dto';
 import { UpdateProofSlaSettingsDto } from './dto/proof-sla-settings.dto';
 import { CompanyStatsQueryDto } from './dto/company-stats-query.dto';
 import { SetSpendingLimitDto } from './dto/spending-limit.dto';
-import { CreateCompanyReviewDto } from './dto/create-company-review.dto';
-import { UpdateCompanyReviewDto } from './dto/update-company-review.dto';
-import { ReplyCompanyReviewDto } from './dto/reply-company-review.dto';
-import { HideCompanyReviewDto } from './dto/hide-company-review.dto';
-import { CompanyReviewsQueryDto } from './dto/company-reviews-query.dto';
+import { UpdateCompanyBrandingDto } from './dto/company-branding.dto';
 
 @ApiTags('companies')
 @Controller('companies')
@@ -205,124 +201,51 @@ export class CompaniesController {
     return this.companiesService.setMemberSpendingLimit(req.user.id, memberId, dto);
   }
 
-  // ── Issue #616: recruiter reviews of companies ────────────────────────────
+  // ── Issue #620: company branding for notification emails ──────────────────
 
-  @Get(':id/reviews')
-  @ApiOperation({
-    summary: 'List public reviews for a company (#616)',
-    description:
-      'Returns paginated, non-hidden reviews for the company together with the average rating.',
-  })
-  @ApiQuery({ name: 'page', required: false, description: 'Page number (default 1)' })
-  @ApiQuery({ name: 'limit', required: false, description: 'Items per page (default 20)' })
-  @ApiResponse({
-    status: 200,
-    description: 'Paginated reviews with averageRating',
-    schema: {
-      properties: {
-        items: { type: 'array', items: { type: 'object' } },
-        total: { type: 'number' },
-        page: { type: 'number' },
-        limit: { type: 'number' },
-        averageRating: { type: 'number', nullable: true },
-        reviewCount: { type: 'number' },
-      },
-    },
-  })
-  @ApiResponse({ status: 404, description: 'Company not found' })
-  getCompanyReviews(
-    @Param('id') id: string,
-    @Query() query: CompanyReviewsQueryDto,
-  ) {
-    return this.companiesService.getCompanyReviews(id, query);
-  }
-
-  @Post(':id/reviews')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.RECRUITER)
-  @ApiOperation({
-    summary: 'Submit a review for a company (#616)',
-    description:
-      'A recruiter may review a company once per COMPLETED engagement. Reviews are ' +
-      'editable for 14 days after submission.',
-  })
-  @ApiResponse({ status: 201, description: 'Review created' })
-  @ApiResponse({ status: 400, description: 'Engagement is not COMPLETED' })
-  @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiResponse({ status: 403, description: 'Caller is not a participant of the engagement' })
-  @ApiResponse({ status: 404, description: 'Company or engagement not found' })
-  @ApiResponse({ status: 409, description: 'Engagement has already been reviewed' })
-  createCompanyReview(
-    @Request() req: any,
-    @Param('id') id: string,
-    @Body() dto: CreateCompanyReviewDto,
-  ) {
-    return this.companiesService.createCompanyReview(req.user.id, id, dto);
-  }
-
-  @Patch(':id/reviews/:reviewId')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.RECRUITER)
-  @ApiOperation({
-    summary: 'Edit your company review (#616)',
-    description: 'Reviews can only be edited by their author within 14 days of submission.',
-  })
-  @ApiResponse({ status: 200, description: 'Review updated' })
-  @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiResponse({ status: 403, description: 'Not the author or the 14-day edit window has passed' })
-  @ApiResponse({ status: 404, description: 'Review not found' })
-  updateCompanyReview(
-    @Request() req: any,
-    @Param('id') id: string,
-    @Param('reviewId') reviewId: string,
-    @Body() dto: UpdateCompanyReviewDto,
-  ) {
-    return this.companiesService.updateCompanyReview(req.user.id, id, reviewId, dto);
-  }
-
-  @Post(':id/reviews/:reviewId/reply')
+  @Get('me/branding')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.COMPANY)
-  @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Post a public reply to a review (#616)',
-    description: 'Only the reviewed company may reply, and only once per review.',
+    summary: 'Get the email branding for your company (#620)',
+    description:
+      'Returns the company logo URL (presigned/CDN, never inlined) and optional accent colour. ' +
+      'Unset values fall back to the default HireSettle branding.',
   })
-  @ApiResponse({ status: 200, description: 'Reply posted' })
+  @ApiResponse({
+    status: 200,
+    description: 'Branding settings',
+    schema: {
+      properties: {
+        logoUrl: { type: 'string', nullable: true },
+        accentColor: { type: 'string', nullable: true, example: '#1A2B3C' },
+        isDefault: { type: 'boolean' },
+      },
+    },
+  })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiResponse({ status: 403, description: 'Caller does not belong to the reviewed company' })
-  @ApiResponse({ status: 404, description: 'Review not found' })
-  @ApiResponse({ status: 409, description: 'Review already has a reply' })
-  replyToCompanyReview(
-    @Request() req: any,
-    @Param('id') id: string,
-    @Param('reviewId') reviewId: string,
-    @Body() dto: ReplyCompanyReviewDto,
-  ) {
-    return this.companiesService.replyToCompanyReview(req.user.id, id, reviewId, dto);
+  getBranding(@Request() req: any) {
+    return this.companiesService.getBranding(req.user.id);
   }
 
-  @Patch(':id/reviews/:reviewId/hide')
+  @Put('me/branding')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
+  @UseGuards(JwtAuthGuard, RolesGuard, CompanyRoleGuard)
+  @Roles(UserRole.COMPANY)
+  @CompanyRoles(CompanyRole.OWNER)
   @ApiOperation({
-    summary: 'Hide an abusive company review (#616)',
-    description: 'Admins can hide a review; hidden reviews are excluded from public listings and averages.',
+    summary: 'Update the email branding for your company (#620)',
+    description:
+      'accentColor must be a 3- or 6-digit hex colour (e.g. #1A2B3C). logoUrl must be a ' +
+      'presigned or CDN URL; logo images are never inlined in emails. Send null to clear a field ' +
+      'and fall back to the default branding.',
   })
-  @ApiResponse({ status: 200, description: 'Review hidden' })
+  @ApiResponse({ status: 200, description: 'Branding updated' })
+  @ApiResponse({ status: 400, description: 'Invalid hex colour or logo URL' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiResponse({ status: 403, description: 'Caller is not an admin' })
-  @ApiResponse({ status: 404, description: 'Review not found' })
-  hideCompanyReview(
-    @Request() req: any,
-    @Param('id') id: string,
-    @Param('reviewId') reviewId: string,
-    @Body() dto: HideCompanyReviewDto,
-  ) {
-    return this.companiesService.hideCompanyReview(req.user.id, id, reviewId, dto);
+  @ApiResponse({ status: 403, description: 'Caller is not the company OWNER' })
+  updateBranding(@Request() req: any, @Body() dto: UpdateCompanyBrandingDto) {
+    return this.companiesService.updateBranding(req.user.id, dto);
   }
 }

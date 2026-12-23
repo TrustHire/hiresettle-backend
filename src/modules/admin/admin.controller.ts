@@ -50,8 +50,7 @@ import { AuthService, RequestMeta } from '../auth/auth.service';
 import { ApiKeysService } from '../auth/api-keys.service';
 import { CreateApiKeyDto } from '../auth/dto/create-api-key.dto';
 import { UpdateApiKeyLimitsDto } from '../auth/dto/update-api-key-limits.dto';
-import { CompaniesService } from '../companies/companies.service';
-import { HideCompanyReviewDto } from '../companies/dto/hide-company-review.dto';
+import { EngagementSurveyService } from '../engagements/engagement-survey.service';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -72,7 +71,7 @@ export class AdminController {
     private readonly authService: AuthService,
     private readonly apiKeys: ApiKeysService,
     private readonly maintenanceMode: MaintenanceModeService,
-    private readonly companiesService: CompaniesService,
+    private readonly engagementSurveys: EngagementSurveyService,
   ) {}
 
   @Get('maintenance-mode')
@@ -466,21 +465,28 @@ export class AdminController {
   }
 
   // ────────────────────────────────────────────────────────────────
-  // Issue #616 — Company reviews moderation
+  // Issue #617 — Post-engagement satisfaction survey (NPS over time)
   // ────────────────────────────────────────────────────────────────
 
-  @Patch('company-reviews/:reviewId/hide')
-  @ApiOperation({ summary: 'Hide or unhide an abusive company review (ADMIN only)' })
-  @ApiParam({ name: 'reviewId', description: 'Company review ID' })
-  @ApiResponse({ status: 200, description: 'Company review visibility updated' })
-  @ApiResponse({ status: 400, description: 'Invalid request body' })
+  @Get('surveys/nps')
+  @ApiOperation({ summary: 'Get NPS over time from post-engagement surveys (ADMIN only)' })
+  @ApiQuery({ name: 'from', required: false, description: 'ISO 8601 start date' })
+  @ApiQuery({ name: 'to', required: false, description: 'ISO 8601 end date' })
+  @ApiQuery({
+    name: 'granularity',
+    required: false,
+    enum: ['daily', 'weekly', 'monthly'],
+    description: 'Bucket size for the time series',
+  })
+  @ApiResponse({ status: 200, description: 'NPS time series retrieved' })
+  @ApiResponse({ status: 400, description: 'Invalid date range or granularity' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden' })
-  @ApiResponse({ status: 404, description: 'Company review not found' })
-  hideCompanyReview(
-    @Param('reviewId') reviewId: string,
-    @Body() dto: HideCompanyReviewDto,
+  getSurveyNps(
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('granularity') granularity?: 'daily' | 'weekly' | 'monthly',
   ) {
-    return this.companiesService.setCompanyReviewHidden(reviewId, dto.hidden);
+    return this.engagementSurveys.getNpsOverTime({ from, to, granularity });
   }
 }

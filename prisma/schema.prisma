@@ -75,6 +75,9 @@ enum NotificationType {
   PAYOUT_FAILED
   CLAIMABLE_BALANCE_CREATED
   CLAIMABLE_BALANCE_REMINDER
+  ENGAGEMENT_SURVEY_REQUESTED
+  RECRUITER_ALERT_MATCHES
+  API_KEY_EXPIRING
 }
 
 // Malware scan state of an uploaded file (#471). Files are only served once CLEAN.
@@ -220,6 +223,10 @@ model User {
   timezone       String?        @default("UTC") // recipient local timezone for scheduling notifications
   rateLimitOverride Int?        // custom per-user request limit for UserJwtSubThrottlerGuard; falls back to default when unset
   avatarUrl      String?        // CDN URL for user avatar
+  // Company branding for notification emails (#620)
+  accentColour   String?        // hex colour, e.g. "#1A2B3C"; null = default branding
+  logoKey        String?        // S3 object key for the company logo (served via presigned/CDN URL)
+  logoUrl        String?        // cached CDN URL for the company logo
   verifiedAt     DateTime?      // Set by an admin after company verification
   deactivatedAt  DateTime?
   failedLoginAttempts Int       @default(0)
@@ -229,6 +236,7 @@ model User {
   googleId       String?   @unique // Google OAuth subject; linked by email when an account already exists
   deletedAt      DateTime?      // GDPR anonymisation timestamp — set when erasure is requested
   anonymizedAt   DateTime?      // Set by PiiAnonymizationSchedulerService once all PII fields are wiped
+  recruiterShortlists RecruiterShortlist[] @relation("RecruiterShortlistRecruiter")
   kycStatus      KycStatus      @default(NONE)
   kycReviewedAt  DateTime?
   kycReviewedBy  String?        // admin userId who approved/rejected
@@ -252,6 +260,14 @@ model User {
   // Company proof review SLA settings (#377)
   proofSlaDays               Int            @default(7)
   proofSlaAction             ProofSlaAction @default(ESCALATE_TO_ADMIN)
+  // Recruiter capacity limit (#608): null = unlimited
+  maxActiveEngagements       Int?
+  // Recruiter invoice details (#611)
+  invoiceLegalName           String?
+  invoiceAddress             String?
+  invoiceTaxId               String?
+  invoiceNumberPrefix        String?
+  invoiceNextNumber          Int            @default(1)
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -292,6 +308,7 @@ model User {
   recruiterFavorites   FavoriteRecruiter[]      @relation("RecruiterFavorites")
   companyMembers       CompanyMember[]          @relation("CompanyOwner")
   memberOfCompanies    CompanyMember[]          @relation("MemberUser")
+  recruiterAlertMatches SavedRecruiterAlertMatch[] @relation("RecruiterAlertMatches")
   escrowSignerSets     CompanyEscrowSignerSet[] @relation("CompanyEscrowSignerSets")
   recoveryCodes        RecoveryCode[]
   trustedDevices       TrustedDevice[]
@@ -308,6 +325,8 @@ model User {
   accountMappings      AccountMapping[]         @relation("CompanyAccountMappings")
   atsIntegrations      AtsIntegration[]         @relation("CompanyAtsIntegrations")
   agencyMembership     AgencyMember?
+  engagementSurveys    EngagementSurvey[]
+  savedRecruiterAlerts SavedRecruiterAlert[]
 
   @@index([role, deactivatedAt])
   @@index([deletedAt, anonymizedAt]) // Used by PiiAnonymizationSchedulerService
@@ -328,6 +347,9 @@ model ApiKey {
   companyId  String?   // optional company scope (defaults to userId for COMPANY users)
   scopes     String[]  @default([]) // e.g. ["engagements:read","engagements:write","webhooks:manage"]
   expiresAt  DateTime?
+  // Expiry reminder tracking (#619) — set once each reminder has been sent
+  reminder14SentAt DateTime?
+  reminder3SentAt  DateTime?
   revokedAt  DateTime?
   lastUsedAt DateTime?
   rateLimit    Int?    // requests per throttle window for this key; null = global THROTTLE_LIMIT
@@ -391,6 +413,10 @@ model Engagement {
   tags             String[]          @default([])  // free-form labels for dashboard filtering (#252)
   archivedAt       DateTime?         // soft-archive timestamp — excluded from default list views
   requiredApprovals Int              @default(1) // number of distinct approvals required before a milestone can be confirmed
+  sequentialMilestones Boolean       @default(false) // #473 — milestone N is blocked until N-1 is confirmed
+  confidential     Boolean           @default(false) // #569 — mask company identity until the recruiter accepts the NDA
+  ndaAccepted      Boolean           @default(false) // #569 — recruiter accepted the NDA for a confidential engagement
+  ndaAcceptedAt    DateTime?         // #569 — timestamp of NDA acceptance
   // Placed candidate details (PII) (#368)
   candidateName     String?
   candidateEmail    String?
@@ -423,6 +449,7 @@ model Engagement {
   disputes        Dispute[]
   arbiterRecusals ArbiterRecusal[]
   attachments     EngagementAttachment[]
+  surveys         EngagementSurvey[]
 
   @@index([status])
   @@index([companyAddress])
@@ -431,7 +458,66 @@ model Engagement {
   @@index([archivedAt])
   @@index([targetStartDate])
   @@index([costCenterId])
+  @@index([status, updatedAt])
   @@map("engagements")
+}
+
+// Post-engagement satisfaction survey (#617). One response per user per
+// engagement; answers are never exposed to the other party.
+model EngagementSurvey {
+  id           String   @id @default(uuid())
+  engagementId String
+  userId       String
+  score        Int      // 0-10 (NPS-style)
+  comment      String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  engagement Engagement @relation(fields: [engagementId], references: [id], onDelete: Cascade)
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([engagementId, userId])
+  @@index([engagementId])
+  @@index([userId])
+  @@index([createdAt])
+  @@map("engagement_surveys")
+}
+
+// Saved recruiter search alerts (#618). Companies save a search and receive
+// a digest of recruiters newly matching it.
+model SavedRecruiterAlert {
+  id         String   @id @default(uuid())
+  userId     String
+  name       String
+  criteria   Json     // serialised recruiter search parameters (specializations, regions, ...)
+  active     Boolean  @default(true)
+  lastRunAt  DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  user    User                        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  matches SavedRecruiterAlertMatch[]
+
+  @@index([userId])
+  @@index([active])
+  @@map("saved_recruiter_alerts")
+}
+
+// De-duplication table for recruiter alert digests (#618): a recruiter is
+// reported at most once per alert.
+model SavedRecruiterAlertMatch {
+  id          String   @id @default(uuid())
+  alertId     String
+  recruiterId String
+  notifiedAt  DateTime @default(now())
+
+  alert     SavedRecruiterAlert @relation(fields: [alertId], references: [id], onDelete: Cascade)
+  recruiter User                @relation("RecruiterAlertMatches", fields: [recruiterId], references: [id], onDelete: Cascade)
+
+  @@unique([alertId, recruiterId])
+  @@index([alertId])
+  @@index([recruiterId])
+  @@map("saved_recruiter_alert_matches")
 }
 
 // Company feedback on a recruiter after an engagement completes.
@@ -1645,4 +1731,59 @@ model AuditChainAnchor {
   createdAt  DateTime @default(now())
 
   @@map("audit_chain_anchors")
+}
+
+
+model RecruiterInvoice {
+  id             String   @id @default(uuid())
+  recruiterId    String
+  payoutId       String   @unique
+  invoiceNumber  String
+  legalName      String?
+  address        String?
+  taxId          String?
+  companyName    String?
+  companyAddress String?
+  amount         String
+  asset          String
+  txHash         String?
+  pdfKey         String?
+  createdAt      DateTime @default(now())
+
+  @@unique([recruiterId, invoiceNumber])
+  @@index([recruiterId])
+  @@map("recruiter_invoices")
+}
+
+
+model RecruiterInviteImport {
+  id          String   @id @default(uuid())
+  companyId   String
+  fileHash    String
+  fileName    String
+  totalRows   Int
+  createdById String
+  createdAt   DateTime @default(now())
+
+  @@unique([companyId, fileHash])
+  @@index([companyId])
+  @@map("recruiter_invite_imports")
+}
+
+
+model RecruiterShortlist {
+  id           String   @id @default(uuid())
+  engagementId String
+  recruiterId  String
+  note         String?  // private note per candidate recruiter
+  createdById  String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  recruiter User @relation("RecruiterShortlistRecruiter", fields: [recruiterId], references: [id], onDelete: Cascade)
+
+  @@unique([engagementId, recruiterId])
+  @@index([engagementId])
+  @@index([recruiterId])
+  @@map("recruiter_shortlists")
 }

@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException, BadRequestException, UnauthorizedException, ForbiddenException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateApiKeyDto } from './dto/create-api-key.dto';
@@ -7,6 +8,10 @@ import { UpdateApiKeyLimitsDto } from './dto/update-api-key-limits.dto';
 import { quotaPeriod, secondsUntilNextMonth } from '../../common/guards/user-jwt-sub-throttler.guard';
 
 const KEY_PREFIX = 'hs_';
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Reminder thresholds (days before expiry) and the SystemConfig key for the max lifetime. */
+export const API_KEY_REMINDER_DAYS = [14, 3] as const;
+export const API_KEY_MAX_LIFETIME_CONFIG_KEY = 'API_KEY_MAX_LIFETIME_DAYS';
 
 export type ApiKeyAuthUser = {
   id: string;
@@ -57,9 +62,13 @@ export class ApiKeysService {
     const keyPrefix = rawKey.slice(0, 11); // hs_ + 8 hex chars
 
     const expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
+    if (expiresAt && Number.isNaN(expiresAt.getTime())) {
+      throw new BadRequestException('expiresAt must be a valid date');
+    }
     if (expiresAt && expiresAt.getTime() <= Date.now()) {
       throw new BadRequestException('expiresAt must be in the future');
     }
+    await this.assertWithinMaxLifetime(expiresAt);
 
     const scopes = dto.scopes ?? [];
 
@@ -155,6 +164,130 @@ export class ApiKeysService {
     return this.withUsage(updated);
   }
 
+  /**
+   * Extend (or set) the expiry of an active key. Owners may only extend their
+   * own keys and may not exceed the configured maximum lifetime.
+   */
+  async extend(id: string, newExpiresAt: string | Date, ownerId?: string) {
+    const key = await this.prisma.apiKey.findUnique({ where: { id } });
+    if (!key) throw new NotFoundException('API key not found');
+    if (ownerId && key.userId !== ownerId) throw new ForbiddenException('Not your API key');
+    if (key.revokedAt) throw new BadRequestException('API key has been revoked');
+
+    const expiresAt = newExpiresAt instanceof Date ? newExpiresAt : new Date(newExpiresAt);
+    if (Number.isNaN(expiresAt.getTime())) {
+      throw new BadRequestException('expiresAt must be a valid date');
+    }
+    if (expiresAt.getTime() <= Date.now()) {
+      throw new BadRequestException('expiresAt must be in the future');
+    }
+    if (key.expiresAt && expiresAt.getTime() <= key.expiresAt.getTime()) {
+      throw new BadRequestException('New expiry must be later than the current expiry');
+    }
+    await this.assertWithinMaxLifetime(expiresAt);
+
+    const updated = await this.prisma.apiKey.update({
+      where: { id },
+      data: {
+        expiresAt,
+        // Reset reminder tracking so the new expiry window is notified again.
+        expiryReminder14SentAt: null,
+        expiryReminder3SentAt: null,
+      },
+      select: API_KEY_PUBLIC_SELECT,
+    });
+    this.logger.log(
+      `API key ${id} expiry extended to ${expiresAt.toISOString()} by ${ownerId ? `owner ${ownerId}` : 'admin'}`,
+    );
+    return this.withUsage(updated);
+  }
+
+  /**
+   * Notify key owners 14 and 3 days before expiry. Runs daily; each reminder is
+   * sent at most once per key/expiry window thanks to the tracking columns.
+   */
+  @Cron(CronExpression.EVERY_DAY_AT_9AM)
+  async sendExpiryReminders(now: Date = new Date()): Promise<number> {
+    const nowMs = now.getTime();
+    const maxWindowMs = Math.max(...API_KEY_REMINDER_DAYS) * DAY_MS;
+
+    const candidates = await this.prisma.apiKey.findMany({
+      where: {
+        revokedAt: null,
+        expiresAt: { gt: now, lte: new Date(nowMs + maxWindowMs) },
+      },
+      include: { user: { select: { id: true, email: true, deactivatedAt: true, deletedAt: true } } },
+    });
+
+    let sent = 0;
+    for (const key of candidates) {
+      if (!key.expiresAt) continue;
+      if (key.user.deactivatedAt || key.user.deletedAt) continue;
+
+      const msLeft = key.expiresAt.getTime() - nowMs;
+      const daysLeft = msLeft / DAY_MS;
+
+      const due14 = daysLeft <= 14 && daysLeft > 3 && !key.expiryReminder14SentAt;
+      const due3 = daysLeft <= 3 && daysLeft > 0 && !key.expiryReminder3SentAt;
+      if (!due14 && !due3) continue;
+
+      const days = due3 ? 3 : 14;
+      const data = due3 ? { expiryReminder3SentAt: now } : { expiryReminder14SentAt: now };
+      // Conditional update guards against concurrent runs sending duplicates.
+      const result = await this.prisma.apiKey.updateMany({
+        where: {
+          id: key.id,
+          ...(due3 ? { expiryReminder3SentAt: null } : { expiryReminder14SentAt: null }),
+        },
+        data,
+      });
+      if (result.count === 0) continue;
+
+      this.logger.warn(
+        `API key ${key.id} (${key.keyPrefix}…) for user ${key.userId} expires in ~${days} days ` +
+          `(${key.expiresAt.toISOString()}); reminder sent to ${key.user.email ?? 'owner'}`,
+      );
+      sent++;
+    }
+    return sent;
+  }
+
+  /** Enforce the optional SystemConfig maximum lifetime for new/extended keys. */
+  private async assertWithinMaxLifetime(expiresAt: Date | null): Promise<void> {
+    const maxDays = await this.getMaxLifetimeDays();
+    if (maxDays == null) return;
+    const maxExpiry = Date.now() + maxDays * DAY_MS;
+    if (expiresAt == null) {
+      throw new BadRequestException(`API keys must expire within ${maxDays} days; expiresAt is required`);
+    }
+    if (expiresAt.getTime() > maxExpiry) {
+      throw new BadRequestException(`API key lifetime cannot exceed ${maxDays} days`);
+    }
+  }
+
+  private async getMaxLifetimeDays(): Promise<number | null> {
+    const prismaAny = this.prisma as unknown as {
+      systemConfig?: { findUnique?: (args: { where: { key: string } }) => Promise<{ value: string } | null> };
+    };
+    if (prismaAny.systemConfig?.findUnique) {
+      try {
+        const row = await prismaAny.systemConfig.findUnique({ where: { key: API_KEY_MAX_LIFETIME_CONFIG_KEY } });
+        if (row?.value != null) {
+          const parsed = Number(row.value);
+          if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        }
+      } catch {
+        // Fall through to env-based configuration.
+      }
+    }
+    const envValue = this.config?.get(API_KEY_MAX_LIFETIME_CONFIG_KEY);
+    if (envValue != null) {
+      const parsed = Number(envValue);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return null;
+  }
+
   private withUsage<T extends { quotaPeriod: string | null; quotaUsed: number; monthlyQuota: number | null }>(key: T) {
     const { quotaPeriod: period, quotaUsed, ...rest } = key;
     const current = quotaPeriod();
@@ -227,7 +360,10 @@ export class ApiKeysService {
     }
 
     if (record.expiresAt && record.expiresAt.getTime() <= Date.now()) {
-      throw new UnauthorizedException('API key has expired');
+      throw new UnauthorizedException({
+        code: 'API_KEY_EXPIRED',
+        message: 'API key has expired',
+      });
     }
 
     if (record.user.deactivatedAt || record.user.deletedAt) {

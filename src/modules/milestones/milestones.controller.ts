@@ -115,7 +115,11 @@ export class MilestonesController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Not a party to this engagement' })
   @ApiResponse({ status: 404, description: 'Engagement or milestone not found' })
-  @ApiResponse({ status: 409, description: 'proofVersion is not the latest proof version' })
+  @ApiResponse({
+    status: 409,
+    description:
+      'proofVersion is not the latest proof version, or the engagement has sequentialMilestones enabled and the previous milestone is not yet confirmed',
+  })
   approve(
     @Param('engagementId') engagementId: string,
     @Param('index', ParseIntPipe) index: number,
@@ -128,7 +132,11 @@ export class MilestonesController {
   @Put(':index/approve')
   @ApiOperation({ summary: 'Approve the latest proof version of a milestone (alias of POST)' })
   @ApiResponse({ status: 200, description: 'Milestone approved successfully' })
-  @ApiResponse({ status: 409, description: 'proofVersion is not the latest proof version' })
+  @ApiResponse({
+    status: 409,
+    description:
+      'proofVersion is not the latest proof version, or the engagement has sequentialMilestones enabled and the previous milestone is not yet confirmed',
+  })
   approvePut(
     @Param('engagementId') engagementId: string,
     @Param('index', ParseIntPipe) index: number,

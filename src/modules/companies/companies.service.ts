@@ -18,6 +18,23 @@ const REVIEW_EDIT_WINDOW_MS = REVIEW_EDIT_WINDOW_DAYS * 24 * 60 * 60 * 1000;
 const DEFAULT_REVIEW_PAGE_SIZE = 20;
 const MAX_REVIEW_PAGE_SIZE = 100;
 
+/** Default HireSettle branding used when a company has not configured its own. */
+export const DEFAULT_EMAIL_BRANDING = {
+  accentColor: '#1F2937',
+  logoUrl: null as string | null,
+} as const;
+
+/** Strict 3- or 6-digit hex colour, e.g. #fff or #1F2937. */
+const HEX_COLOR_REGEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+/** Presigned URL lifetime for company logos embedded in emails (15 minutes). */
+const LOGO_URL_TTL_SECONDS = 15 * 60;
+
+export interface CompanyEmailBranding {
+  accentColor: string;
+  logoUrl: string | null;
+}
+
 @Injectable()
 export class CompaniesService {
   private readonly logger = new Logger(CompaniesService.name);
@@ -378,6 +395,126 @@ export class CompaniesService {
       ...(dateTo ? { dateTo: new Date(dateTo).toISOString() } : {}),
       generatedAt: new Date().toISOString(),
     };
+  }
+
+  // ── Issue #620: company branding for notification emails ──────────────────
+
+  /**
+   * Read the branding configured on the company profile.
+   * Returns null values when unset so callers can fall back to defaults.
+   */
+  async getCompanyBranding(userId: string) {
+    const companyId = await this.resolveCompanyId(userId);
+
+    const company = await this.prisma.user.findUnique({
+      where: { id: companyId },
+      select: { companyLogoUrl: true, companyAccentColor: true },
+    });
+    if (!company) throw new NotFoundException('Company not found');
+
+    return {
+      companyId,
+      logoUrl: company.companyLogoUrl ?? null,
+      accentColor: company.companyAccentColor ?? null,
+    };
+  }
+
+  /**
+   * Update the company profile branding. The accent colour must be a valid
+   * hex value; pass `null` to clear it and fall back to the default.
+   */
+  async updateCompanyBranding(
+    userId: string,
+    dto: { logoUrl?: string | null; accentColor?: string | null },
+  ) {
+    const companyId = await this.resolveCompanyId(userId);
+
+    if (dto.accentColor !== undefined && dto.accentColor !== null) {
+      if (!HEX_COLOR_REGEX.test(dto.accentColor)) {
+        throw new BadRequestException(
+          'accentColor must be a hex colour such as #1F2937 or #fff',
+        );
+      }
+    }
+
+    if (dto.logoUrl !== undefined && dto.logoUrl !== null) {
+      if (typeof dto.logoUrl !== 'string' || dto.logoUrl.trim().length === 0) {
+        throw new BadRequestException('logoUrl must be a non-empty string or null');
+      }
+    }
+
+    const updated = await this.prisma.user.update({
+      where: { id: companyId },
+      data: {
+        ...(dto.logoUrl !== undefined ? { companyLogoUrl: dto.logoUrl } : {}),
+        ...(dto.accentColor !== undefined
+          ? {
+              companyAccentColor:
+                dto.accentColor === null ? null : dto.accentColor.toUpperCase(),
+            }
+          : {}),
+      },
+      select: { companyLogoUrl: true, companyAccentColor: true },
+    });
+
+    return {
+      companyId,
+      logoUrl: updated.companyLogoUrl ?? null,
+      accentColor: updated.companyAccentColor ?? null,
+    };
+  }
+
+  /**
+   * Resolve the branding to use for an engagement-related notification email.
+   *
+   * - The logo is never inlined: it is resolved to a short-lived presigned URL
+   *   (or a CDN URL when the stored value is already absolute).
+   * - Any unset or invalid value falls back to the HireSettle defaults.
+   */
+  async resolveEmailBranding(companyId: string): Promise<CompanyEmailBranding> {
+    const company = await this.prisma.user.findUnique({
+      where: { id: companyId },
+      select: { companyLogoUrl: true, companyAccentColor: true },
+    });
+
+    const storedColor = company?.companyAccentColor ?? null;
+    const accentColor =
+      storedColor && HEX_COLOR_REGEX.test(storedColor)
+        ? storedColor.toUpperCase()
+        : DEFAULT_EMAIL_BRANDING.accentColor;
+
+    const logoUrl = await this.resolveLogoUrl(company?.companyLogoUrl ?? null);
+
+    return { accentColor, logoUrl };
+  }
+
+  /**
+   * Turn a stored logo reference into a URL safe to embed in an email.
+   * Absolute http(s) URLs (CDN) are returned as-is; storage keys are signed.
+   */
+  private async resolveLogoUrl(stored: string | null): Promise<string | null> {
+    if (!stored) return DEFAULT_EMAIL_BRANDING.logoUrl;
+
+    if (/^https?:\/\//i.test(stored)) {
+      return stored;
+    }
+
+    const signer = (this.prisma as any).s3Presign;
+    if (!signer || typeof signer.getSignedUrl !== 'function') {
+      this.logger.warn(
+        'No presigner configured; falling back to default email branding logo',
+      );
+      return DEFAULT_EMAIL_BRANDING.logoUrl;
+    }
+
+    try {
+      return await signer.getSignedUrl(stored, LOGO_URL_TTL_SECONDS);
+    } catch (err) {
+      this.logger.warn(
+        `Failed to presign company logo (${stored}): ${(err as Error).message}`,
+      );
+      return DEFAULT_EMAIL_BRANDING.logoUrl;
+    }
   }
 
   // ── Issue #479: per-member spending limits ────────────────────────────────
