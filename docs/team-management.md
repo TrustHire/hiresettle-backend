@@ -102,6 +102,10 @@ Notes:
 
 Enterprise companies can manage membership through SAML or OIDC instead of email invites. See the [Single Sign-On guide](./sso.md) for configuring SAML/OIDC, domain verification and auto-join, and troubleshooting common SSO errors.
 
+## Recruiting Agencies
+
+Individual recruiter accounts can be grouped into a recruiting agency with shared branding, a consolidated dashboard, and owner-level visibility into member engagements. See the [Recruiting Agencies guide](./agencies.md) for how to create an agency, invite or remove members, and understand payout split rules.
+
 ## Change a Member's Role
 
 ```http

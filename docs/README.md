@@ -7,6 +7,7 @@ This directory contains the technical documentation for the HireSettle backend.
 | Document | Description |
 |----------|-------------|
 | [Admin Guide](./admin-guide.md) | Admin-only API endpoints, required role, and admin user management. |
+| [Agencies](./agencies.md) | Recruiting agency accounts, member invites and removal, the agency dashboard, member engagement views, and payout split rules. |
 | [Admin CLI](./cli.md) | Every CLI command, its arguments, examples, and required environment variables. |
 | [Alerts](./alerts.md) | Prometheus alerting rules for latency, error rate, queue depth, and pool exhaustion. |
 | [Architecture](./architecture.md) | System diagram, NestJS module layout, and external service interactions. |
