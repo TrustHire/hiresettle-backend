@@ -43,6 +43,7 @@ This directory contains the technical documentation for the HireSettle backend.
 | [SSO](./sso.md) | SAML/OIDC configuration for enterprise companies, Okta/Azure AD/Google Workspace setup, domain verification, auto-join, and troubleshooting. |
 | [Stellar Integration](./stellar-integration.md) | Integration details with the Stellar blockchain, event polling, and contract interaction. |
 | [Stellar Transactions](./stellar-transactions.md) | Transaction submission queue, sequence numbers, fee-bump sponsorship, Horizon failover, circuit breaker, and troubleshooting. |
+| [Payouts](./payouts.md) | Recruiter payout pipeline from milestone release to wallet — SEP-24 anchor off-ramp, interactive withdrawal flow, status polling, expiry handling, and claimable balance fallback. |
 | [Team Management](./team-management.md) | Company member invites, acceptance, role permissions, and removing members. |
 | [Data Retention](./data-retention.md) | Retention windows, account deletion lifecycle, scheduled PII anonymization job, and env vars. |
 | [API Versioning](./api-versioning.md) | Current URL versioning convention and deprecation/sunset policy. |
