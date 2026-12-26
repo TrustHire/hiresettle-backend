@@ -6,6 +6,7 @@ This directory contains the technical documentation for the HireSettle backend.
 
 | Document | Description |
 |----------|-------------|
+| [Accounting Export](./accounting-export.md) | Connecting Xero or QuickBooks, account mappings, what is synced, sync schedule and log, and troubleshooting. |
 | [Admin Guide](./admin-guide.md) | Admin-only API endpoints, required role, and admin user management. |
 | [Admin CLI](./cli.md) | Every CLI command, its arguments, examples, and required environment variables. |
 | [Alerts](./alerts.md) | Prometheus alerting rules for latency, error rate, queue depth, and pool exhaustion. |
@@ -31,6 +32,7 @@ This directory contains the technical documentation for the HireSettle backend.
 | [Multi-Currency](./multi-currency.md) | `ALLOWED_TOKENS` configuration for accepting multiple Stellar token contracts. |
 | [Multisig Escrow](./multisig-escrow.md) | Multisig company escrow accounts: signer sets, thresholds, and creating, signing, and submitting pending transactions. |
 | [Notifications Guide](./notifications-guide.md) | How in-app, email, and SSE notifications are delivered and configured. |
+| [OAuth Clients](./oauth-clients.md) | Registering OAuth 2.0 client-credentials apps, requesting tokens, scopes, token lifetime, and OAuth clients vs API keys. |
 | [OpenAPI Guide](./openapi-guide.md) | Swagger UI access, OpenAPI decorator conventions, and schema generation. |
 | [Performance](./performance.md) | k6 performance test scenarios, p95 SLO target, and how to add new scenarios. |
 | [Queues](./queues.md) | BullMQ queue names, producers, processors, retry settings, Bull Board access, and dead-letter event requeueing. |
