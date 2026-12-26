@@ -99,3 +99,7 @@ Prometheus metrics exposed:
   - Configure multiple `HORIZON_URLS` so `HorizonFailoverService` can fail over automatically.
   - Check `stellar_circuit_breaker_state` in Prometheus; if `1` (open), wait for `STELLAR_BREAKER_RESET_TIMEOUT` (default 30s) or verify upstream RPC/Horizon reachability.
   - Query `GET /api/v1/stellar/tx/:hash` to check whether a timed-out submission actually landed on-ledger (final `success` / `failed` statuses are cached for 7 days).
+
+## See Also
+
+- [Payouts](./payouts.md) — SEP-24 off-ramp, claimable balance fallback, and the full recruiter payout pipeline.
