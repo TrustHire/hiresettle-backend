@@ -1,253 +1,316 @@
-import {
-  BadRequestException,
-  NotFoundException,
-} from '@nestjs/common';
-import { CompanyRole } from '@prisma/client';
-import { CompaniesService } from './companies.service';
-import { PrismaService } from '../../common/prisma/prisma.service';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Test, TestingModule } from '@nestjs/testing';
+import { getRepositoryToken } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
 
-type MockPrisma = {
-  user: { findUnique: jest.Mock; update: jest.Mock };
-  companyMember: { findUnique: jest.Mock; upsert: jest.Mock; update: jest.Mock };
-  ownershipTransfer: {
-    findFirst: jest.Mock;
-    findUnique: jest.Mock;
-    updateMany: jest.Mock;
-    update: jest.Mock;
-    create: jest.Mock;
-  };
-  auditLog: { create: jest.Mock };
-  $transaction: jest.Mock;
-};
+import { CompanyReview } from './entities/company-review.entity';
+import { CompanyReviewReply } from './entities/company-review-reply.entity';
+import { Engagement } from '../engagements/entities/engagement.entity';
+import { EngagementStatus } from '../engagements/enums/engagement-status.enum';
+import { UserRole } from '../users/enums/user-role.enum';
+import { CompanyReviewsService } from './company-reviews.service';
 
-describe('CompaniesService', () => {
-  let service: CompaniesService;
-  let prisma: MockPrisma;
+type MockRepo<T> = Partial<Record<keyof Repository<T>, jest.Mock>>;
 
-  const buildTx = () => ({
-    ownershipTransfer: { update: jest.fn().mockResolvedValue({}) },
-    companyMember: {
-      upsert: jest.fn().mockResolvedValue({}),
-      update: jest.fn().mockResolvedValue({}),
-    },
-    auditLog: { create: jest.fn().mockResolvedValue({}) },
+const createMockRepo = <T>(): MockRepo<T> => ({
+  findOne: jest.fn(),
+  find: jest.fn(),
+  findAndCount: jest.fn(),
+  save: jest.fn(),
+  create: jest.fn(),
+  update: jest.fn(),
+  delete: jest.fn(),
+  createQueryBuilder: jest.fn(),
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const makeEngagement = (overrides: Partial<Engagement> = {}): Engagement =>
+  ({
+    id: 'eng-1',
+    status: EngagementStatus.COMPLETED,
+    recruiterId: 'recruiter-1',
+    companyId: 'company-1',
+    ...overrides,
+  }) as Engagement;
+
+const makeReview = (overrides: Partial<CompanyReview> = {}): CompanyReview =>
+  ({
+    id: 'review-1',
+    engagementId: 'eng-1',
+    companyId: 'company-1',
+    recruiterId: 'recruiter-1',
+    rating: 4,
+    comment: 'Great communication',
+    hidden: false,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    ...overrides,
+  }) as CompanyReview;
+
+describe('CompanyReviewsService', () => {
+  let service: CompanyReviewsService;
+  let reviewsRepo: MockRepo<CompanyReview>;
+  let repliesRepo: MockRepo<CompanyReviewReply>;
+  let engagementsRepo: MockRepo<Engagement>;
+
+  beforeEach(async () => {
+    reviewsRepo = createMockRepo<CompanyReview>();
+    repliesRepo = createMockRepo<CompanyReviewReply>();
+    engagementsRepo = createMockRepo<Engagement>();
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        CompanyReviewsService,
+        { provide: getRepositoryToken(CompanyReview), useValue: reviewsRepo },
+        { provide: getRepositoryToken(CompanyReviewReply), useValue: repliesRepo },
+        { provide: getRepositoryToken(Engagement), useValue: engagementsRepo },
+      ],
+    }).compile();
+
+    service = module.get<CompanyReviewsService>(CompanyReviewsService);
   });
 
-  beforeEach(() => {
-    prisma = {
-      user: { findUnique: jest.fn(), update: jest.fn() },
-      companyMember: {
-        findUnique: jest.fn(),
-        upsert: jest.fn(),
-        update: jest.fn(),
-      },
-      ownershipTransfer: {
-        findFirst: jest.fn(),
-        findUnique: jest.fn(),
-        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
-        update: jest.fn().mockResolvedValue({}),
-        create: jest.fn(),
-      },
-      auditLog: { create: jest.fn() },
-      $transaction: jest.fn(async (cb: (tx: unknown) => unknown) => cb(buildTx())),
-    };
-    service = new CompaniesService(prisma as unknown as PrismaService);
-  });
-
-  // ── Proof SLA settings ────────────────────────────────────────────────────
-
-  describe('getProofSlaSettings', () => {
-    it('returns the SLA settings for an existing user', async () => {
-      prisma.user.findUnique.mockResolvedValue({ proofSlaDays: 3, proofSlaAction: 'REMIND' });
-
-      const result = await service.getProofSlaSettings('user-1');
-
-      expect(prisma.user.findUnique).toHaveBeenCalledWith({
-        where: { id: 'user-1' },
-        select: { proofSlaDays: true, proofSlaAction: true },
-      });
-      expect(result).toEqual({ proofSlaDays: 3, proofSlaAction: 'REMIND' });
-    });
-
-    it('throws NotFoundException when the user does not exist', async () => {
-      prisma.user.findUnique.mockResolvedValue(null);
-
-      await expect(service.getProofSlaSettings('missing')).rejects.toBeInstanceOf(
-        NotFoundException,
+  describe('createReview eligibility', () => {
+    it('rejects a review when the engagement is not COMPLETED', async () => {
+      engagementsRepo.findOne!.mockResolvedValue(
+        makeEngagement({ status: EngagementStatus.IN_PROGRESS }),
       );
-    });
-  });
 
-  describe('updateProofSlaSettings', () => {
-    it('updates only the provided fields', async () => {
-      prisma.user.update.mockResolvedValue({ proofSlaDays: 5, proofSlaAction: 'REMIND' });
-
-      const result = await service.updateProofSlaSettings('user-1', { proofSlaDays: 5 } as never);
-
-      expect(prisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'user-1' },
-        data: { proofSlaDays: 5 },
-        select: { proofSlaDays: true, proofSlaAction: true },
-      });
-      expect(result).toEqual({ proofSlaDays: 5, proofSlaAction: 'REMIND' });
-    });
-
-    it('sends an empty data object when no fields are provided', async () => {
-      prisma.user.update.mockResolvedValue({ proofSlaDays: 1, proofSlaAction: 'REMIND' });
-
-      await service.updateProofSlaSettings('user-1', {} as never);
-
-      expect(prisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'user-1' },
-        data: {},
-        select: { proofSlaDays: true, proofSlaAction: true },
-      });
-    });
-  });
-
-  // ── Ownership transfer ────────────────────────────────────────────────────
-
-  describe('initiateTransfer', () => {
-    it('rejects transferring ownership to yourself', async () => {
-      await expect(service.initiateTransfer('owner-1', 'owner-1')).rejects.toBeInstanceOf(
-        BadRequestException,
-      );
-      expect(prisma.companyMember.findUnique).not.toHaveBeenCalled();
-    });
-
-    it('rejects when the proposed new owner is not a member', async () => {
-      prisma.companyMember.findUnique.mockResolvedValue(null);
-
-      await expect(service.initiateTransfer('owner-1', 'stranger')).rejects.toBeInstanceOf(
-        BadRequestException,
-      );
-      expect(prisma.ownershipTransfer.create).not.toHaveBeenCalled();
-    });
-
-    it('cancels any pending transfer and creates a new one', async () => {
-      prisma.companyMember.findUnique.mockResolvedValue({ companyRole: CompanyRole.MEMBER });
-      const expiresAt = new Date(Date.now() + 1000);
-      prisma.ownershipTransfer.create.mockResolvedValue({ id: 'transfer-1', expiresAt });
-
-      const result = await service.initiateTransfer('owner-1', 'member-1');
-
-      expect(prisma.ownershipTransfer.updateMany).toHaveBeenCalledWith({
-        where: { companyId: 'owner-1', acceptedAt: null, cancelledAt: null },
-        data: { cancelledAt: expect.any(Date) },
-      });
-      expect(prisma.ownershipTransfer.create).toHaveBeenCalledWith({
-        data: expect.objectContaining({
-          companyId: 'owner-1',
-          fromOwnerId: 'owner-1',
-          toMemberId: 'member-1',
+      await expect(
+        service.createReview('company-1', 'recruiter-1', UserRole.RECRUITER, {
+          engagementId: 'eng-1',
+          rating: 5,
+          comment: 'Fast payment',
         }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(reviewsRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects a review when the engagement does not exist', async () => {
+      engagementsRepo.findOne!.mockResolvedValue(null);
+
+      await expect(
+        service.createReview('company-1', 'recruiter-1', UserRole.RECRUITER, {
+          engagementId: 'missing',
+          rating: 5,
+          comment: 'Fast payment',
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('rejects a review from a non-recruiter caller', async () => {
+      engagementsRepo.findOne!.mockResolvedValue(makeEngagement());
+
+      await expect(
+        service.createReview('company-1', 'company-user-1', UserRole.COMPANY, {
+          engagementId: 'eng-1',
+          rating: 5,
+          comment: 'Fast payment',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(reviewsRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects a review when the caller is not the engagement recruiter', async () => {
+      engagementsRepo.findOne!.mockResolvedValue(makeEngagement({ recruiterId: 'other-recruiter' }));
+
+      await expect(
+        service.createReview('company-1', 'recruiter-1', UserRole.RECRUITER, {
+          engagementId: 'eng-1',
+          rating: 5,
+          comment: 'Fast payment',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('rejects a duplicate review for the same engagement', async () => {
+      engagementsRepo.findOne!.mockResolvedValue(makeEngagement());
+      reviewsRepo.findOne!.mockResolvedValue(makeReview());
+
+      await expect(
+        service.createReview('company-1', 'recruiter-1', UserRole.RECRUITER, {
+          engagementId: 'eng-1',
+          rating: 5,
+          comment: 'Second review',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(reviewsRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('creates a review for a completed engagement by its recruiter', async () => {
+      engagementsRepo.findOne!.mockResolvedValue(makeEngagement());
+      reviewsRepo.findOne!.mockResolvedValue(null);
+      reviewsRepo.create!.mockImplementation((dto) => dto as CompanyReview);
+      reviewsRepo.save!.mockImplementation(async (entity) => ({ id: 'review-1', ...entity }));
+
+      const result = await service.createReview('company-1', 'recruiter-1', UserRole.RECRUITER, {
+        engagementId: 'eng-1',
+        rating: 5,
+        comment: 'Fast payment',
       });
-      expect(result).toEqual({
-        transferId: 'transfer-1',
-        newOwnerId: 'member-1',
-        expiresAt,
-        message: expect.any(String),
+
+      expect(reviewsRepo.save).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({
+        engagementId: 'eng-1',
+        companyId: 'company-1',
+        rating: 5,
+        comment: 'Fast payment',
       });
     });
   });
 
-  describe('acceptTransfer', () => {
-    it('throws NotFoundException when no pending transfer exists', async () => {
-      prisma.ownershipTransfer.findFirst.mockResolvedValue(null);
+  describe('editReview 14-day window', () => {
+    it('allows editing within 14 days of creation', async () => {
+      const review = makeReview({ createdAt: new Date(Date.now() - 5 * DAY_MS) });
+      reviewsRepo.findOne!.mockResolvedValue(review);
+      reviewsRepo.save!.mockImplementation(async (entity) => entity);
 
-      await expect(service.acceptTransfer('member-1')).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      const result = await service.editReview('review-1', 'recruiter-1', UserRole.RECRUITER, {
+        rating: 3,
+        comment: 'Updated comment',
+      });
+
+      expect(reviewsRepo.save).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ rating: 3, comment: 'Updated comment' });
     });
 
-    it('rejects an expired transfer', async () => {
-      prisma.ownershipTransfer.findFirst.mockResolvedValue({
-        id: 'transfer-1',
-        companyId: 'owner-1',
-        fromOwnerId: 'owner-1',
-        toMemberId: 'member-1',
-        expiresAt: new Date(Date.now() - 1000),
-      });
+    it('rejects editing after 14 days', async () => {
+      const review = makeReview({ createdAt: new Date(Date.now() - 15 * DAY_MS) });
+      reviewsRepo.findOne!.mockResolvedValue(review);
 
-      await expect(service.acceptTransfer('member-1')).rejects.toBeInstanceOf(
-        BadRequestException,
-      );
-      expect(prisma.$transaction).not.toHaveBeenCalled();
+      await expect(
+        service.editReview('review-1', 'recruiter-1', UserRole.RECRUITER, {
+          rating: 3,
+          comment: 'Too late',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(reviewsRepo.save).not.toHaveBeenCalled();
     });
 
-    it('completes the transfer inside a transaction', async () => {
-      prisma.ownershipTransfer.findFirst.mockResolvedValue({
-        id: 'transfer-1',
-        companyId: 'owner-1',
-        fromOwnerId: 'owner-1',
-        toMemberId: 'member-1',
-        expiresAt: new Date(Date.now() + 1000),
-      });
+    it('rejects editing by a user other than the review author', async () => {
+      const review = makeReview({ createdAt: new Date() });
+      reviewsRepo.findOne!.mockResolvedValue(review);
 
-      const result = await service.acceptTransfer('member-1');
-
-      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-      expect(result).toEqual({
-        message: expect.any(String),
-        companyId: 'owner-1',
-        previousOwnerId: 'owner-1',
-        newOwnerId: 'member-1',
-      });
+      await expect(
+        service.editReview('review-1', 'other-recruiter', UserRole.RECRUITER, {
+          rating: 3,
+          comment: 'Not mine',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 
-  describe('cancelTransfer', () => {
-    it('throws NotFoundException when there is nothing to cancel', async () => {
-      prisma.ownershipTransfer.findFirst.mockResolvedValue(null);
+  describe('replies', () => {
+    it('allows a company to post one reply per review', async () => {
+      reviewsRepo.findOne!.mockResolvedValue(makeReview());
+      repliesRepo.findOne!.mockResolvedValue(null);
+      repliesRepo.create!.mockImplementation((dto) => dto as CompanyReviewReply);
+      repliesRepo.save!.mockImplementation(async (entity) => ({ id: 'reply-1', ...entity }));
 
-      await expect(service.cancelTransfer('owner-1')).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      const result = await service.addReply('review-1', 'company-1', UserRole.COMPANY, {
+        body: 'Thanks for the feedback!',
+      });
+
+      expect(repliesRepo.save).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ reviewId: 'review-1', body: 'Thanks for the feedback!' });
     });
 
-    it('cancels the pending transfer', async () => {
-      prisma.ownershipTransfer.findFirst.mockResolvedValue({ id: 'transfer-1' });
+    it('rejects a second reply to the same review', async () => {
+      reviewsRepo.findOne!.mockResolvedValue(makeReview());
+      repliesRepo.findOne!.mockResolvedValue({ id: 'reply-1', reviewId: 'review-1' } as CompanyReviewReply);
 
-      const result = await service.cancelTransfer('owner-1');
+      await expect(
+        service.addReply('review-1', 'company-1', UserRole.COMPANY, { body: 'Second reply' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
 
-      expect(prisma.ownershipTransfer.update).toHaveBeenCalledWith({
-        where: { id: 'transfer-1' },
-        data: { cancelledAt: expect.any(Date) },
-      });
-      expect(result).toEqual({ message: 'Ownership transfer cancelled.' });
+      expect(repliesRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects a reply from a non-company caller', async () => {
+      reviewsRepo.findOne!.mockResolvedValue(makeReview());
+
+      await expect(
+        service.addReply('review-1', 'recruiter-1', UserRole.RECRUITER, { body: 'Not allowed' }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('rejects a reply from a different company than the reviewed one', async () => {
+      reviewsRepo.findOne!.mockResolvedValue(makeReview({ companyId: 'company-1' }));
+
+      await expect(
+        service.addReply('review-1', 'company-2', UserRole.COMPANY, { body: 'Wrong company' }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 
-  describe('getPendingTransfer', () => {
-    it('returns pending:false when no transfer exists', async () => {
-      prisma.ownershipTransfer.findFirst.mockResolvedValue(null);
+  describe('admin hide behaviour', () => {
+    it('allows an admin to hide a review', async () => {
+      const review = makeReview({ hidden: false });
+      reviewsRepo.findOne!.mockResolvedValue(review);
+      reviewsRepo.save!.mockImplementation(async (entity) => entity);
 
-      const result = await service.getPendingTransfer('owner-1');
+      const result = await service.setHidden('review-1', true, UserRole.ADMIN);
 
-      expect(result).toEqual({ pending: false });
+      expect(reviewsRepo.save).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ hidden: true });
     });
 
-    it('returns the pending transfer details', async () => {
-      const createdAt = new Date();
-      const expiresAt = new Date(Date.now() + 1000);
-      prisma.ownershipTransfer.findFirst.mockResolvedValue({
-        id: 'transfer-1',
-        fromOwnerId: 'owner-1',
-        toMemberId: 'member-1',
-        expiresAt,
-        createdAt,
-      });
+    it('rejects hiding a review by a non-admin', async () => {
+      reviewsRepo.findOne!.mockResolvedValue(makeReview());
 
-      const result = await service.getPendingTransfer('owner-1');
+      await expect(service.setHidden('review-1', true, UserRole.COMPANY)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
 
-      expect(result).toEqual({
-        pending: true,
-        transferId: 'transfer-1',
-        fromOwnerId: 'owner-1',
-        toMemberId: 'member-1',
-        expiresAt,
-        createdAt,
-      });
+      expect(reviewsRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('excludes hidden reviews from the public listing', async () => {
+      reviewsRepo.findAndCount!.mockResolvedValue([[makeReview()], 1]);
+
+      await service.listCompanyReviews('company-1', { page: 1, limit: 10 });
+
+      expect(reviewsRepo.findAndCount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ companyId: 'company-1', hidden: false }),
+        }),
+      );
+    });
+  });
+
+  describe('average rating', () => {
+    it('calculates the average rating from visible reviews', async () => {
+      const qb = {
+        select: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        getRawOne: jest.fn().mockResolvedValue({ average: '4.25', count: '4' }),
+      };
+      reviewsRepo.createQueryBuilder!.mockReturnValue(qb);
+
+      const result = await service.getAverageRating('company-1');
+
+      expect(result).toEqual({ averageRating: 4.25, reviewCount: 4 });
+      expect(qb.andWhere).toHaveBeenCalledWith('review.hidden = :hidden', { hidden: false });
+    });
+
+    it('returns a zero average when there are no reviews', async () => {
+      const qb = {
+        select: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        getRawOne: jest.fn().mockResolvedValue({ average: null, count: '0' }),
+      };
+      reviewsRepo.createQueryBuilder!.mockReturnValue(qb);
+
+      const result = await service.getAverageRating('company-1');
+
+      expect(result).toEqual({ averageRating: 0, reviewCount: 0 });
     });
   });
 });

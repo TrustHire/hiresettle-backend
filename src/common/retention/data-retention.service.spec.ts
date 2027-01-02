@@ -4,27 +4,37 @@ import { Logger } from '@nestjs/common';
 import { DataRetentionService } from './data-retention.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { DistributedLockService } from '../lock/distributed-lock.service';
+import { StorageService } from '../storage/storage.service';
 
 describe('DataRetentionService', () => {
   let service: DataRetentionService;
   let prisma: {
     notification: { deleteMany: jest.Mock };
-    securityEvent: { deleteMany: jest.Mock };
+    securityEvent: { deleteMany: jest.Mock; create: jest.Mock };
     idempotencyKey: { deleteMany: jest.Mock };
     refreshToken: { deleteMany: jest.Mock };
     dataDeletionRequest: { deleteMany: jest.Mock };
+    submission: { findMany: jest.Mock; updateMany: jest.Mock };
   };
   let config: { get: jest.Mock };
   let lock: { tryAcquireLock: jest.Mock; releaseLock: jest.Mock };
+  let storage: { deleteFile: jest.Mock };
 
   beforeEach(async () => {
     prisma = {
       notification: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      securityEvent: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      securityEvent: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        create: jest.fn().mockResolvedValue({}),
+      },
       idempotencyKey: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       refreshToken: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       dataDeletionRequest: {
         deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      submission: {
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
     };
 
@@ -37,12 +47,17 @@ describe('DataRetentionService', () => {
       releaseLock: jest.fn().mockResolvedValue(undefined),
     };
 
+    storage = {
+      deleteFile: jest.fn().mockResolvedValue(undefined),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         DataRetentionService,
         { provide: PrismaService, useValue: prisma },
         { provide: ConfigService, useValue: config },
         { provide: DistributedLockService, useValue: lock },
+        { provide: StorageService, useValue: storage },
       ],
     }).compile();
 
@@ -341,6 +356,157 @@ describe('DataRetentionService', () => {
         'cron:data-retention',
         'lock-token-123',
       );
+    });
+  });
+
+  describe('submission retention (#621)', () => {
+    const fixedNow = new Date('2026-06-15T03:00:00.000Z');
+
+    const daysAgo = (days: number) => {
+      const d = new Date(fixedNow);
+      d.setDate(d.getDate() - days);
+      return d;
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers().setSystemTime(fixedNow);
+    });
+
+    it('anonymises submissions on closed engagements past the retention window and deletes resume files from S3', async () => {
+      const staleSubmission = {
+        id: 'sub-1',
+        candidateName: 'Jane Doe',
+        candidateEmail: 'jane.doe@example.com',
+        candidatePhone: '+15550001111',
+        resumeKey: 'resumes/sub-1.pdf',
+        anonymisedAt: null,
+        stageHistory: [{ stage: 'APPLIED', at: fixedNow }],
+      };
+      prisma.submission.findMany.mockResolvedValueOnce([staleSubmission]);
+      prisma.submission.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      const summary = await service.enforceRetention();
+
+      expect(prisma.submission.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            anonymisedAt: null,
+            engagement: expect.objectContaining({
+              status: 'CLOSED',
+              closedAt: { lt: daysAgo(180) },
+            }),
+          }),
+        }),
+      );
+
+      expect(prisma.submission.updateMany).toHaveBeenCalledWith({
+        where: { id: { in: ['sub-1'] } },
+        data: {
+          candidateName: null,
+          candidateEmail: null,
+          candidatePhone: null,
+          resumeKey: null,
+          anonymisedAt: fixedNow,
+        },
+      });
+
+      expect(storage.deleteFile).toHaveBeenCalledWith('resumes/sub-1.pdf');
+      expect(summary.categories['submissions']).toEqual({
+        deleted: 1,
+        skipped: false,
+      });
+    });
+
+    it('leaves submissions within the retention window untouched', async () => {
+      prisma.submission.findMany.mockResolvedValueOnce([]);
+
+      await service.enforceRetention();
+
+      expect(prisma.submission.updateMany).not.toHaveBeenCalled();
+      expect(storage.deleteFile).not.toHaveBeenCalled();
+    });
+
+    it('uses a configurable retention window for submissions', async () => {
+      config.get.mockImplementation((key: string, defaultValue?: number) =>
+        key === 'RETENTION_SUBMISSIONS_DAYS' ? 30 : defaultValue,
+      );
+
+      await service.enforceRetention();
+
+      expect(prisma.submission.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            engagement: expect.objectContaining({
+              closedAt: { lt: daysAgo(30) },
+            }),
+          }),
+        }),
+      );
+    });
+
+    it('preserves stage history when anonymising submissions', async () => {
+      prisma.submission.findMany.mockResolvedValueOnce([
+        {
+          id: 'sub-2',
+          candidateName: 'John Roe',
+          candidateEmail: 'john.roe@example.com',
+          candidatePhone: null,
+          resumeKey: null,
+          anonymisedAt: null,
+          stageHistory: [{ stage: 'INTERVIEW', at: fixedNow }],
+        },
+      ]);
+      prisma.submission.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      await service.enforceRetention();
+
+      const updateArg = prisma.submission.updateMany.mock.calls[0][0];
+      expect(updateArg.data).not.toHaveProperty('stageHistory');
+      expect(storage.deleteFile).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('eraseCandidateData (#621)', () => {
+    it('anonymises submissions by email and logs a SecurityEvent without storing erased data', async () => {
+      const email = 'candidate@example.com';
+      prisma.submission.findMany.mockResolvedValueOnce([
+        {
+          id: 'sub-9',
+          candidateEmail: email,
+          resumeKey: 'resumes/sub-9.pdf',
+        },
+      ]);
+      prisma.submission.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      await service.eraseCandidateData(email);
+
+      expect(prisma.submission.updateMany).toHaveBeenCalledWith({
+        where: { id: { in: ['sub-9'] } },
+        data: expect.objectContaining({
+          candidateName: null,
+          candidateEmail: null,
+          candidatePhone: null,
+          resumeKey: null,
+          anonymisedAt: expect.any(Date),
+        }),
+      });
+      expect(storage.deleteFile).toHaveBeenCalledWith('resumes/sub-9.pdf');
+
+      expect(prisma.securityEvent.create).toHaveBeenCalledTimes(1);
+      const eventArg = prisma.securityEvent.create.mock.calls[0][0];
+      const serialised = JSON.stringify(eventArg);
+      expect(serialised).not.toContain(email);
+      expect(serialised).not.toContain('resumes/sub-9.pdf');
+    });
+
+    it('logs a SecurityEvent even when no submissions match the email', async () => {
+      prisma.submission.findMany.mockResolvedValueOnce([]);
+
+      await service.eraseCandidateData('nobody@example.com');
+
+      expect(prisma.submission.updateMany).not.toHaveBeenCalled();
+      expect(storage.deleteFile).not.toHaveBeenCalled();
+      expect(prisma.securityEvent.create).toHaveBeenCalledTimes(1);
     });
   });
 });

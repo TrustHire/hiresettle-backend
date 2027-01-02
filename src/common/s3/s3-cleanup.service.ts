@@ -19,6 +19,7 @@ import { DistributedLockService } from '../lock/distributed-lock.service';
  * - User.avatarUrl (for avatar uploads)
  * - DisputeEvidence.s3Path (for evidence uploads)
  * - KycDocument.s3Path (for KYC uploads)
+ * - CandidateSubmission.resumeS3Key (for resume uploads)
  */
 @Injectable()
 export class S3CleanupService {
@@ -58,6 +59,10 @@ export class S3CleanupService {
         // Cleanup orphaned KYC uploads
         const deletedKyc = await this.cleanupOrphanedKyc(cutoffDate);
         totalDeleted += deletedKyc;
+
+        // Cleanup orphaned resume uploads
+        const deletedResumes = await this.cleanupOrphanedResumes(cutoffDate);
+        totalDeleted += deletedResumes;
 
         this.logger.log(
           `Cleanup completed. Deleted ${totalDeleted} orphaned objects (grace period: ${this.gracePeriodHours}h)`,
@@ -154,6 +159,35 @@ export class S3CleanupService {
   }
 
   /**
+   * Cleanup orphaned resume uploads in the resumes/ prefix.
+   *
+   * Anonymised submissions have their resume reference cleared (and the file
+   * deleted by the retention job), so any resume object still present in S3
+   * without a matching submission reference is orphaned.
+   */
+  private async cleanupOrphanedResumes(cutoffDate: Date): Promise<number> {
+    const resumeObjects = await this.s3.listObjects('resumes/');
+    const referencedPaths = await this.getReferencedResumePaths();
+
+    let deleted = 0;
+
+    for (const obj of resumeObjects) {
+      if (obj.lastModified > cutoffDate) {
+        continue; // Skip objects within grace period
+      }
+
+      if (!referencedPaths.includes(obj.key)) {
+        await this.s3.deleteObject(obj.key);
+        deleted++;
+        this.logger.debug(`Deleted orphaned resume: ${obj.key}`);
+      }
+    }
+
+    this.logger.log(`Deleted ${deleted} orphaned resume file(s)`);
+    return deleted;
+  }
+
+  /**
    * Get all avatar URLs referenced in the database.
    */
   private async getReferencedAvatarPaths(): Promise<(string | null)[]> {
@@ -187,5 +221,26 @@ export class S3CleanupService {
     });
 
     return docs.map((d) => d.s3Path);
+  }
+
+  /**
+   * Get all resume S3 keys referenced by candidate submissions.
+   *
+   * Includes anonymised submissions: their resume reference should already have
+   * been cleared (and the file deleted) by the retention job, so any remaining
+   * reference is still treated as live to avoid deleting data that is still
+   * linked from the database.
+   */
+  private async getReferencedResumePaths(): Promise<string[]> {
+    const submissions = await this.prisma.candidateSubmission.findMany({
+      where: {
+        resumeS3Key: { not: null },
+      },
+      select: { resumeS3Key: true },
+    });
+
+    return submissions
+      .map((s) => s.resumeS3Key)
+      .filter((key): key is string => !!key);
   }
 }

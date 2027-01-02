@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -8,7 +8,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 
 export type ReleaseResult =
   | { mode: 'direct'; txHash: string }
-  | { mode: 'claimable_balance'; txHash: string; balanceId: string };
+  | { mode: 'claimable_balance'; txHash: string; balanceId: string }
+  | { mode: 'path_payment'; txHash: string; deliveryTxHash: string; deliveredAsset: string; deliveredAmount: string };
 
 const CB_CREATE_ATTEMPTS = 3;
 
@@ -31,11 +32,39 @@ export class PayoutDeliveryService {
     private readonly prisma: PrismaService,
     private readonly stellar: StellarService,
     private readonly notifications: NotificationsService,
-    config: ConfigService,
+    private readonly config: ConfigService,
   ) {
     this.reclaimDays = Number(config.get('CLAIMABLE_BALANCE_RECLAIM_DAYS', 90));
   }
 
+
+  private getAllowedTokens(): string[] {
+    const raw = this.config.get<string>('ALLOWED_TOKENS', '');
+    return raw.split(',').map((t) => t.trim()).filter(Boolean);
+  }
+
+  private async recordMilestonePayout(data: {
+    engagementId: string;
+    milestoneIndex: number;
+    sourceAsset: string;
+    sourceAmount: string;
+    deliveredAsset: string;
+    deliveredAmount: string;
+    exchangeRate: string;
+    pathUsed: boolean;
+    txHash: string;
+  }) {
+    // Best-effort record; do not fail the release if recording fails.
+    try {
+      await (this.prisma as any).milestonePayout.upsert({
+        where: { engagementId_milestoneIndex: { engagementId: data.engagementId, milestoneIndex: data.milestoneIndex } },
+        update: data,
+        create: data,
+      });
+    } catch (err) {
+      this.logger.warn(`Failed to record milestone payout for ${data.engagementId}[${data.milestoneIndex}]: ${(err as Error).message}`);
+    }
+  }
   async releaseMilestone(engagementId: string, milestoneIndex: number): Promise<ReleaseResult> {
     // Idempotency: a previous attempt already delivered via claimable balance.
     const existing = await this.prisma.claimableBalance.findUnique({
@@ -59,19 +88,189 @@ export class PayoutDeliveryService {
     }
 
     const { recruiterAddress, tokenAddress } = milestone.engagement;
+    const recruiterId = milestone.engagement.recruiterId;
+    const amount = BigInt(milestone.amount ?? 0);
+
+    // Preferred payout asset (issue #612): attempt path payment when recruiter opted in.
+    const preferred = await this.tryPreferredAssetPayout({
+      engagementId,
+      milestoneIndex,
+      recruiterId,
+      recruiterAddress,
+      sourceAsset: tokenAddress,
+      sourceAmount: amount,
+    });
+    if (preferred) return preferred;
+
     const hasTrustline = await this.stellar.hasTrustline(recruiterAddress, tokenAddress);
     if (hasTrustline) {
-      return { mode: 'direct', txHash: await this.stellar.releaseMilestonePayment(engagementId, milestoneIndex) };
+      const txHash = await this.stellar.releaseMilestonePayment(engagementId, milestoneIndex);
+      await this.recordMilestonePayout({
+        engagementId,
+        milestoneIndex,
+        sourceAsset: tokenAddress,
+        sourceAmount: amount.toString(),
+        deliveredAsset: tokenAddress,
+        deliveredAmount: amount.toString(),
+        exchangeRate: '1',
+        pathUsed: false,
+        txHash,
+      });
+      return { mode: 'direct', txHash };
     }
 
     return this.releaseAsClaimableBalance({
       engagementId,
       milestoneIndex,
       recruiterAddress,
-      recruiterId: milestone.engagement.recruiterId,
+      recruiterId,
       tokenAddress,
-      amount: BigInt(milestone.amount ?? 0),
+      amount,
     });
+  }
+
+  private async tryPreferredAssetPayout(params: {
+    engagementId: string;
+    milestoneIndex: number;
+    recruiterId: string | null;
+    recruiterAddress: string;
+    sourceAsset: string;
+    sourceAmount: bigint;
+  }): Promise<ReleaseResult | null> {
+    const { engagementId, milestoneIndex, recruiterId, recruiterAddress, sourceAsset, sourceAmount } = params;
+    if (!recruiterId || sourceAmount <= 0n) return null;
+
+    const recruiter = await this.prisma.user.findUnique({
+      where: { id: recruiterId },
+      select: { preferredPayoutAsset: true, maxPayoutSlippageBps: true } as any,
+    }) as any;
+    const preferredAsset = recruiter?.preferredPayoutAsset;
+    if (!preferredAsset || preferredAsset === sourceAsset) return null;
+
+    const allowed = this.getAllowedTokens();
+    if (allowed.length > 0 && !allowed.includes(preferredAsset)) {
+      this.logger.warn(`Preferred payout asset ${preferredAsset} for recruiter ${recruiterId} is not in ALLOWED_TOKENS; falling back`);
+      return null;
+    }
+
+    // Destination must be able to receive the preferred asset.
+    const hasPreferredTrustline = await this.stellar.hasTrustline(recruiterAddress, preferredAsset);
+    if (!hasPreferredTrustline) return null;
+
+    const quote = await this.stellar.findStrictSendPath({
+      sourceAsset,
+      sourceAmountStroops: sourceAmount,
+      destAsset: preferredAsset,
+    });
+    if (!quote || quote.destinationAmountStroops <= 0n) {
+      this.logger.log(`No path found for ${engagementId}[${milestoneIndex}] ${sourceAsset} -> ${preferredAsset}; falling back`);
+      return null;
+    }
+
+    const slippageBps = Math.max(0, Math.min(10_000, recruiter?.maxPayoutSlippageBps ?? 100));
+    const destMin = (quote.destinationAmountStroops * BigInt(10_000 - slippageBps)) / 10_000n;
+    if (destMin <= 0n) {
+      this.logger.warn(`Slippage/destination too low for ${engagementId}[${milestoneIndex}]; falling back`);
+      return null;
+    }
+
+    const relay = this.stellar.getBackendAccountAddress();
+    if (!relay) return null;
+
+    // Release original asset to relay, then path-pay to recruiter in preferred asset.
+    const releaseTxHash = await this.stellar.releaseMilestonePaymentTo(engagementId, milestoneIndex, relay);
+    try {
+      const deliveryTxHash = await this.stellar.sendStrictSendPathPayment({
+        destination: recruiterAddress,
+        sourceAsset,
+        sourceAmountStroops: sourceAmount,
+        destAsset: preferredAsset,
+        destMinStroops: destMin,
+        path: quote.path,
+      });
+
+      const rate = quote.destinationAmountStroops > 0n
+        ? (Number(quote.destinationAmountStroops) / Number(sourceAmount)).toString()
+        : '0';
+
+      await this.recordMilestonePayout({
+        engagementId,
+        milestoneIndex,
+        sourceAsset,
+        sourceAmount: sourceAmount.toString(),
+        deliveredAsset: preferredAsset,
+        deliveredAmount: quote.destinationAmountStroops.toString(),
+        exchangeRate: rate,
+        pathUsed: true,
+        txHash: deliveryTxHash,
+      });
+
+      return {
+        mode: 'path_payment',
+        txHash: releaseTxHash,
+        deliveryTxHash,
+        deliveredAsset: preferredAsset,
+        deliveredAmount: quote.destinationAmountStroops.toString(),
+      };
+    } catch (err) {
+      this.logger.warn(
+        `Path payment failed for ${engagementId}[${milestoneIndex}], falling back to original asset: ${(err as Error).message}`,
+      );
+      // Funds were already released to relay. Do NOT release again; hand over original asset.
+      try {
+        const hasTrustline = await this.stellar.hasTrustline(recruiterAddress, sourceAsset);
+        if (hasTrustline) {
+          // Send original asset from relay to recruiter directly.
+          const deliveryTxHash = await this.stellar.sendStrictSendPathPayment({
+            destination: recruiterAddress,
+            sourceAsset,
+            sourceAmountStroops: sourceAmount,
+            destAsset: sourceAsset,
+            destMinStroops: sourceAmount,
+            path: [],
+          });
+          await this.recordMilestonePayout({
+            engagementId,
+            milestoneIndex,
+            sourceAsset,
+            sourceAmount: sourceAmount.toString(),
+            deliveredAsset: sourceAsset,
+            deliveredAmount: sourceAmount.toString(),
+            exchangeRate: '1',
+            pathUsed: false,
+            txHash: deliveryTxHash,
+          });
+          return { mode: 'direct', txHash: deliveryTxHash };
+        }
+        // No trustline for original asset either: create claimable balance from relay (no contract release).
+        const created = await this.stellar.createClaimableBalance({
+          recipient: recruiterAddress,
+          tokenAddress: sourceAsset,
+          amountStroops: sourceAmount,
+          reclaimAfterSeconds: this.reclaimDays * 24 * 60 * 60,
+          memo: `hs:${engagementId}`,
+        });
+        await this.prisma.claimableBalance.create({
+          data: {
+            balanceId: created.balanceId,
+            recruiterId,
+            recipientAddress: recruiterAddress,
+            engagementId,
+            milestoneIndex,
+            asset: sourceAsset,
+            amount: sourceAmount,
+            txHash: created.txHash,
+          },
+        });
+        await this.notifyCreated({ engagementId, milestoneIndex, recruiterAddress, tokenAddress: sourceAsset, amount: sourceAmount, balanceId: created.balanceId });
+        return { mode: 'claimable_balance', txHash: created.txHash, balanceId: created.balanceId };
+      } catch (fallbackErr) {
+        this.logger.error(
+          `MANUAL ACTION REQUIRED: original asset funds for ${engagementId}[${milestoneIndex}] are in relay ${relay} after failed path payment`,
+        );
+        throw fallbackErr;
+      }
+    }
   }
 
   private async releaseAsClaimableBalance(params: {

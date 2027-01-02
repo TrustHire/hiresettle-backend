@@ -1049,6 +1049,74 @@ export class StellarService implements OnModuleInit {
     return parseFloat(`${whole}.${fraction}`).toFixed(decimals);
   }
 
+
+  /**
+   * Find a strict-send path from sourceAsset to destAsset.
+   * Returns destination amount (in stroops) and the path assets, or null when no path exists.
+   */
+  async findStrictSendPath(params: {
+    sourceAsset: string;
+    sourceAmountStroops: bigint;
+    destAsset: string;
+  }): Promise<{ destinationAmountStroops: bigint; path: Asset[] } | null> {
+    if (params.sourceAsset === params.destAsset) {
+      return { destinationAmountStroops: params.sourceAmountStroops, path: [] };
+    }
+    const source = this.toClassicAsset(params.sourceAsset);
+    const dest = this.toClassicAsset(params.destAsset);
+    const amount = this.stroopsToUsdc(params.sourceAmountStroops, 7);
+    const server = this.horizon();
+    const res = await server.strictSendPaths(source, amount, [dest]).call();
+    const records = (res as any).records ?? [];
+    if (!records.length) return null;
+    // pick best (highest destination amount)
+    let best = records[0];
+    for (const r of records) {
+      if (parseFloat(r.destination_amount) > parseFloat(best.destination_amount)) best = r;
+    }
+    const path = (best.path ?? []).map((p: any) =>
+      p.asset_type === 'native' ? Asset.native() : new Asset(p.asset_code, p.asset_issuer),
+    );
+    const destStroops = this.usdcToStroops(String(best.destination_amount));
+    return { destinationAmountStroops: destStroops, path };
+  }
+
+  /**
+   * Send a strict-send path payment from the backend keypair.
+   * `destMinStroops` enforces max slippage.
+   */
+  async sendStrictSendPathPayment(params: {
+    destination: string;
+    sourceAsset: string;
+    sourceAmountStroops: bigint;
+    destAsset: string;
+    destMinStroops: bigint;
+    path: Asset[];
+  }): Promise<string> {
+    const keypair = this.requireBackendKeypair();
+    const server = this.horizon();
+    const source = await server.loadAccount(keypair.publicKey());
+    const sendAsset = this.toClassicAsset(params.sourceAsset);
+    const destAsset = this.toClassicAsset(params.destAsset);
+    const sendAmount = this.stroopsToUsdc(params.sourceAmountStroops, 7);
+    const destMin = this.stroopsToUsdc(params.destMinStroops, 7);
+    const tx = new TransactionBuilder(source, {
+      fee: BASE_FEE,
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(Operation.pathPaymentStrictSend({
+        sendAsset,
+        sendAmount,
+        destination: params.destination,
+        destAsset,
+        destMin,
+        path: params.path,
+      }))
+      .setTimeout(60)
+      .build();
+    const { txHash } = await this.submitAndConfirm(tx);
+    return txHash;
+  }
   /** Convert human-readable USDC amount to stroops (backward compatibility) */
   usdcToStroops(usdc: string): bigint {
     const [whole, fraction = ""] = usdc.split(".");

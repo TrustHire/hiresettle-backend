@@ -29,16 +29,60 @@ export function buildEngagementRefUrl(engagementId: string): string {
 }
 
 /**
+ * Company identity fields that must never leak for confidential engagements
+ * until the recruiter has accepted the NDA (#569).
+ */
+const CONFIDENTIAL_COMPANY_FIELDS = [
+  "companyName",
+  "companyLogo",
+  "companyLogoUrl",
+  "companyWebsite",
+  "companyWebsiteUrl",
+] as const;
+
+const CONFIDENTIAL_COMPANY_PLACEHOLDER = "Confidential";
+
+function isConfidentialMaskRequired(payload: Record<string, unknown>): boolean {
+  if (payload.confidential !== true) {
+    return false;
+  }
+  return !payload.ndaAcceptedAt;
+}
+
+function maskConfidentialCompanyFields(
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isConfidentialMaskRequired(payload)) {
+    return payload;
+  }
+
+  const masked: Record<string, unknown> = { ...payload };
+  for (const field of CONFIDENTIAL_COMPANY_FIELDS) {
+    if (field in masked) {
+      masked[field] = null;
+    }
+  }
+  if ("companyName" in masked) {
+    masked.companyName = CONFIDENTIAL_COMPANY_PLACEHOLDER;
+  }
+  return masked;
+}
+
+/**
  * Serializes a webhook payload for delivery, enforcing a maximum body size.
  * When the full JSON-serialized payload would exceed `maxBytes`, a compact
  * reference form is sent instead, pointing the receiver at the full
  * resource via `ref` rather than inlining the (oversized) data.
+ *
+ * Confidential engagements whose recruiter has not yet accepted the NDA have
+ * company name, logo and website masked before serialization (#569).
  */
 export function buildWebhookRawBody(
   payload: WebhookPayload & Record<string, unknown>,
   maxBytes: number = getWebhookMaxPayloadBytes(),
 ): string {
-  const full = JSON.stringify(payload);
+  const safePayload = maskConfidentialCompanyFields(payload);
+  const full = JSON.stringify(safePayload);
   if (Buffer.byteLength(full, "utf8") <= maxBytes) {
     return full;
   }

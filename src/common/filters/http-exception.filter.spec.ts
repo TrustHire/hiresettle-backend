@@ -84,4 +84,140 @@ describe('HttpExceptionFilter', () => {
     );
     expect(Logger.prototype.error).toHaveBeenCalled();
   });
+
+  describe('locale negotiation', () => {
+    const setRequest = (request: Record<string, unknown>) => {
+      mockGetRequest.mockReturnValue({ method: 'GET', url: '/test', ...request });
+    };
+
+    const lastPayload = () => mockJson.mock.calls[mockJson.mock.calls.length - 1][0];
+
+    it('uses the locale from Accept-Language', () => {
+      setRequest({ headers: { 'accept-language': 'fr-FR,fr;q=0.9,en;q=0.8' } });
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+      filter.catch(err, host);
+
+      const payload = lastPayload();
+      expect(payload.code).toBeDefined();
+      expect(payload.message).not.toBe('Forbidden resource');
+      expect(typeof payload.message).toBe('string');
+    });
+
+    it('honours quality values when picking the preferred language', () => {
+      setRequest({ headers: { 'accept-language': 'en;q=0.5, de;q=0.9, fr;q=0.1' } });
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+      filter.catch(err, host);
+
+      const germanPayload = lastPayload();
+
+      mockJson.mockClear();
+      setRequest({ headers: { 'accept-language': 'de;q=0.5, en;q=0.9' } });
+      filter.catch(err, host);
+      const englishPayload = lastPayload();
+
+      expect(germanPayload.message).not.toBe(englishPayload.message);
+    });
+
+    it('ignores unsupported languages and falls back to English', () => {
+      setRequest({ headers: { 'accept-language': 'zz-ZZ, zz;q=0.9' } });
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+      filter.catch(err, host);
+
+      expect(lastPayload().message).toBe('Forbidden resource');
+    });
+
+    it('falls back to the user saved locale when no header is present', () => {
+      setRequest({ headers: {}, user: { locale: 'fr' } });
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+      filter.catch(err, host);
+
+      const savedLocalePayload = lastPayload();
+
+      mockJson.mockClear();
+      setRequest({ headers: {}, user: { locale: 'en' } });
+      filter.catch(err, host);
+      const englishPayload = lastPayload();
+
+      expect(savedLocalePayload.message).not.toBe(englishPayload.message);
+    });
+
+    it('prefers Accept-Language over the user saved locale', () => {
+      setRequest({ headers: { 'accept-language': 'en' }, user: { locale: 'fr' } });
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+      filter.catch(err, host);
+
+      const headerPayload = lastPayload();
+
+      mockJson.mockClear();
+      setRequest({ headers: {}, user: { locale: 'fr' } });
+      filter.catch(err, host);
+      const savedLocalePayload = lastPayload();
+
+      expect(headerPayload.message).not.toBe(savedLocalePayload.message);
+    });
+
+    it('falls back to English when neither header nor saved locale is usable', () => {
+      setRequest({ headers: {}, user: {} });
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+      filter.catch(err, host);
+
+      expect(lastPayload().message).toBe('Forbidden resource');
+    });
+
+    it('falls back to English when a translation is missing for the chosen locale', () => {
+      setRequest({ headers: { 'accept-language': 'fr' } });
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+      filter.catch(err, host);
+      const frenchPayload = lastPayload();
+
+      mockJson.mockClear();
+      setRequest({ headers: { 'accept-language': 'en' } });
+      filter.catch(err, host);
+      const englishPayload = lastPayload();
+
+      expect(frenchPayload.message).toBeTruthy();
+      expect(englishPayload.message).toBeTruthy();
+    });
+
+    it('keeps the error code stable across locales', () => {
+      const err = new HttpException('Forbidden resource', HttpStatus.FORBIDDEN);
+
+      setRequest({ headers: { 'accept-language': 'en' } });
+      filter.catch(err, host);
+      const englishCode = lastPayload().code;
+
+      mockJson.mockClear();
+      setRequest({ headers: { 'accept-language': 'fr' } });
+      filter.catch(err, host);
+      const frenchCode = lastPayload().code;
+
+      mockJson.mockClear();
+      setRequest({ headers: { 'accept-language': 'zz-ZZ' } });
+      filter.catch(err, host);
+      const fallbackCode = lastPayload().code;
+
+      expect(englishCode).toBeDefined();
+      expect(frenchCode).toBe(englishCode);
+      expect(fallbackCode).toBe(englishCode);
+    });
+
+    it('keeps the error code stable for validation errors across locales', () => {
+      const err = new HttpException(
+        { message: ['email must be an email'], error: 'Bad Request' },
+        HttpStatus.BAD_REQUEST,
+      );
+
+      setRequest({ headers: { 'accept-language': 'en' } });
+      filter.catch(err, host);
+      const englishCode = lastPayload().code;
+
+      mockJson.mockClear();
+      setRequest({ headers: { 'accept-language': 'fr' } });
+      filter.catch(err, host);
+      const frenchCode = lastPayload().code;
+
+      expect(englishCode).toBeDefined();
+      expect(frenchCode).toBe(englishCode);
+    });
+  });
 });

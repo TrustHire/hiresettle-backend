@@ -28,4 +28,10 @@ export class UserProfileDto {
 
   @ApiProperty({ example: 'en', description: 'BCP-47 locale tag used for localized email templates' })
   locale: string;
+
+  @ApiProperty({ required: false, nullable: true })
+  preferredPayoutAsset: string | null;
+
+  @ApiProperty({ required: false, nullable: true })
+  maxPayoutSlippageBps: number | null;
 }

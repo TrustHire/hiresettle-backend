@@ -1,5 +1,5 @@
 import { ApiProperty } from "@nestjs/swagger";
-import { IsEmail, IsOptional, IsString, MaxLength } from "class-validator";
+import { IsEmail, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from "class-validator";
 
 export class UpdateProfileDto {
   @ApiProperty({ example: "Ada Lovelace", required: false })
@@ -36,4 +36,17 @@ export class UpdateProfileDto {
     message: 'locale must be a BCP-47 tag such as "en" or "es"',
   })
   locale?: string;
+
+  @ApiProperty({ example: 'USDC:ISSUER', required: false, description: 'Preferred payout asset (must be in ALLOWED_TOKENS). Recruiters only.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  preferredPayoutAsset?: string;
+
+  @ApiProperty({ example: 100, required: false, description: 'Max slippage for path payments in basis points (0-10000).' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  maxPayoutSlippageBps?: number;
 }

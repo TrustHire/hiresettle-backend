@@ -1,4 +1,10 @@
-import { Injectable, NotFoundException, Inject } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  Inject,
+} from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
 import { Prisma } from '@prisma/client';
@@ -14,6 +20,26 @@ interface CurrentUser {
   role: string;
 }
 
+export const MAX_RECRUITER_ALERTS_PER_USER = 10;
+
+export interface RecruiterAlertCriteria {
+  search?: string;
+  specialization?: string;
+  region?: string;
+}
+
+export interface RecruiterAlertMatchResult {
+  alertId: string;
+  userId: string;
+  matches: Array<{
+    id: string;
+    name: string | null;
+    stellarAddress: string | null;
+    avatarUrl: string | null;
+    createdAt: Date;
+  }>;
+}
+
 @Injectable()
 export class RecruitersService {
   constructor(
@@ -22,14 +48,27 @@ export class RecruitersService {
     private readonly reviewsService: RecruiterReviewsService,
   ) {}
 
-  async listRecruiters({ search, page = 1, limit = 20, cursor }: SearchRecruitersDto = {}) {
-    const where: Prisma.UserWhereInput = {
+  private buildRecruiterSearchWhere(
+    criteria: RecruiterAlertCriteria = {},
+  ): Prisma.UserWhereInput {
+    const { search, specialization, region } = criteria;
+    return {
       role: UserRole.RECRUITER,
       deactivatedAt: null,
       ...(search && search.trim()
         ? { name: { contains: search.trim(), mode: 'insensitive' } }
         : {}),
+      ...(specialization && specialization.trim()
+        ? { specializations: { has: specialization.trim() } }
+        : {}),
+      ...(region && region.trim()
+        ? { region: { equals: region.trim(), mode: 'insensitive' } }
+        : {}),
     };
+  }
+
+  async listRecruiters({ search, page = 1, limit = 20, cursor }: SearchRecruitersDto = {}) {
+    const where: Prisma.UserWhereInput = this.buildRecruiterSearchWhere({ search });
 
     if (cursor) {
       const data = await this.prisma.user.findMany({
@@ -193,5 +232,134 @@ export class RecruitersService {
         paymentReleased: m.paymentReleased?.toString() ?? null,
       })),
     };
+  }
+
+  async createAlert(user: CurrentUser, criteria: RecruiterAlertCriteria) {
+    const existingCount = await this.prisma.savedRecruiterAlert.count({
+      where: { userId: user.id },
+    });
+    if (existingCount >= MAX_RECRUITER_ALERTS_PER_USER) {
+      throw new BadRequestException(
+        `You can save at most ${MAX_RECRUITER_ALERTS_PER_USER} recruiter alerts`,
+      );
+    }
+
+    const normalized: RecruiterAlertCriteria = {
+      search: criteria.search?.trim() || undefined,
+      specialization: criteria.specialization?.trim() || undefined,
+      region: criteria.region?.trim() || undefined,
+    };
+
+    if (!normalized.search && !normalized.specialization && !normalized.region) {
+      throw new BadRequestException('At least one search criterion is required');
+    }
+
+    return this.prisma.savedRecruiterAlert.create({
+      data: {
+        userId: user.id,
+        criteria: normalized as unknown as Prisma.InputJsonValue,
+        isPaused: false,
+      },
+    });
+  }
+
+  async listAlerts(user: CurrentUser) {
+    return this.prisma.savedRecruiterAlert.findMany({
+      where: { userId: user.id },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  private async findOwnedAlert(user: CurrentUser, alertId: string) {
+    const alert = await this.prisma.savedRecruiterAlert.findUnique({
+      where: { id: alertId },
+    });
+    if (!alert) {
+      throw new NotFoundException('Recruiter alert not found');
+    }
+    if (alert.userId !== user.id) {
+      throw new ForbiddenException('You do not own this recruiter alert');
+    }
+    return alert;
+  }
+
+  async pauseAlert(user: CurrentUser, alertId: string, isPaused = true) {
+    await this.findOwnedAlert(user, alertId);
+    return this.prisma.savedRecruiterAlert.update({
+      where: { id: alertId },
+      data: { isPaused },
+    });
+  }
+
+  async deleteAlert(user: CurrentUser, alertId: string) {
+    await this.findOwnedAlert(user, alertId);
+    await this.prisma.savedRecruiterAlert.delete({ where: { id: alertId } });
+    return { deleted: true, id: alertId };
+  }
+
+  /**
+   * Finds recruiters newly matching a single alert, de-duplicated against
+   * previously recorded matches, and records the new matches so they are
+   * reported only once per alert.
+   */
+  async findNewMatchesForAlert(alert: {
+    id: string;
+    userId: string;
+    criteria: Prisma.JsonValue;
+  }): Promise<RecruiterAlertMatchResult> {
+    const criteria = (alert.criteria ?? {}) as RecruiterAlertCriteria;
+    const where = this.buildRecruiterSearchWhere(criteria);
+
+    const previouslyMatched = await this.prisma.savedRecruiterAlertMatch.findMany({
+      where: { alertId: alert.id },
+      select: { recruiterId: true },
+    });
+    const seenIds = new Set(previouslyMatched.map((m) => m.recruiterId));
+
+    const candidates = await this.prisma.user.findMany({
+      where,
+      select: {
+        id: true,
+        name: true,
+        stellarAddress: true,
+        avatarUrl: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const newMatches = candidates.filter((c) => !seenIds.has(c.id));
+    if (newMatches.length === 0) {
+      return { alertId: alert.id, userId: alert.userId, matches: [] };
+    }
+
+    await this.prisma.savedRecruiterAlertMatch.createMany({
+      data: newMatches.map((m) => ({
+        alertId: alert.id,
+        recruiterId: m.id,
+      })),
+      skipDuplicates: true,
+    });
+
+    return { alertId: alert.id, userId: alert.userId, matches: newMatches };
+  }
+
+  /**
+   * Runs matching for every active (non-paused) alert. Intended to be invoked
+   * by the daily digest job.
+   */
+  async runAllActiveAlerts(): Promise<RecruiterAlertMatchResult[]> {
+    const alerts = await this.prisma.savedRecruiterAlert.findMany({
+      where: { isPaused: false },
+    });
+
+    const results: RecruiterAlertMatchResult[] = [];
+    for (const alert of alerts) {
+      const result = await this.findNewMatchesForAlert(alert);
+      if (result.matches.length > 0) {
+        results.push(result);
+      }
+    }
+    return results;
   }
 }
