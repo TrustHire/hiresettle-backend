@@ -1,5 +1,5 @@
 import {
-  Injectable, NotFoundException, ConflictException, BadRequestException, Logger, ForbiddenException, Optional,
+  Injectable, NotFoundException, ConflictException, BadRequestException, Logger, ForbiddenException, Optional, GoneException,
 } from '@nestjs/common';
 import { User, EngagementStatus, MilestoneKind, MilestoneStatus, NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -11,6 +11,13 @@ import { AuditLogService } from './audit-log.service';
 import { resolveProofRequirements } from '../milestones/proof-requirements';
 import { cursorPage } from '../../common/pagination/cursor-pagination';
 import { ExchangeRateService } from '../../common/exchange-rates/exchange-rate.service';
+import { DistributedLockService } from '../../common/locks/distributed-lock.service';
+
+/** Default lifetime of a public listing before it expires (#623). */
+const DEFAULT_LISTING_EXPIRY_DAYS = 30;
+const LISTING_EXPIRY_LOCK_KEY = 'listings:expiry-sweep';
+const LISTING_EXPIRY_LOCK_TTL_MS = 5 * 60 * 1000;
+=======
 
 const ENGAGEMENT_SORTABLE_FIELDS: Record<string, string> = {
   createdAt: 'createdAt',
@@ -30,6 +37,28 @@ function isEngagementOverdue(engagement: any, now = new Date()): boolean {
   return new Date(engagement.targetStartDate).getTime() < now.getTime();
 }
 
+/**
+ * True when the company identity of a confidential engagement (#569) must be hidden.
+ * The company is revealed only once the invited recruiter has accepted the NDA.
+ */
+function isCompanyMasked(engagement: any): boolean {
+  return Boolean(engagement?.confidential) && !engagement?.ndaAccepted;
+}
+
+/** Masks company-identifying fields on an engagement payload for confidential engagements (#569). */
+function maskCompanyFields(engagement: any): any {
+  if (!isCompanyMasked(engagement)) return engagement;
+  return {
+    ...engagement,
+    companyName: null,
+    companyLogo: null,
+    companyWebsite: null,
+    company: engagement.company
+      ? { ...engagement.company, name: null, logo: null, website: null }
+      : engagement.company,
+  };
+}
+
 @Injectable()
 export class EngagementsService {
   private readonly logger = new Logger(EngagementsService.name);
@@ -39,7 +68,29 @@ export class EngagementsService {
     private readonly stellar: StellarService,
     private readonly notifications: NotificationsService,
     private readonly auditLog: AuditLogService,
+    @Optional() private readonly locks?: DistributedLockService,
   ) {}
+
+  /** Default expiry for a newly created listing (#623). */
+  private defaultListingExpiry(): Date {
+    const days = Number(process.env.LISTING_EXPIRY_DAYS) || DEFAULT_LISTING_EXPIRY_DAYS;
+    return new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+  }
+
+  /** True when the listing has passed its expiry date (#623). */
+  private isListingExpired(engagement: { expiresAt?: Date | string | null; status?: EngagementStatus }, now = new Date()): boolean {
+    if (engagement.status === EngagementStatus.EXPIRED) return true;
+    if (!engagement.expiresAt) return false;
+    return new Date(engagement.expiresAt).getTime() <= now.getTime();
+  }
+
+  /** Rejects applications to a listing that has expired (#623). */
+  private assertListingNotExpired(engagement: { expiresAt?: Date | string | null; status?: EngagementStatus }): void {
+    if (this.isListingExpired(engagement)) {
+      throw new GoneException('This listing has expired and is no longer accepting applications');
+    }
+  }
+=======
 
   // ----------------------------------------------------------
   // CREATE — validates, checks balance, submits on-chain, persists
@@ -72,7 +123,10 @@ export class EngagementsService {
         customFields: mergedData.customFields ?? undefined,
         targetStartDate: mergedData.targetStartDate ? new Date(mergedData.targetStartDate) : null,
         status: 'PENDING_ACCEPTANCE',
+        expiresAt: this.defaultListingExpiry(),
         templateVersionId: templateVersion?.id,
+        sequentialMilestones: mergedData.sequentialMilestones ?? false,
+        confidential: mergedData.confidential ?? false,
         milestones: { create: milestoneData },
       },
       include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
@@ -204,6 +258,8 @@ export class EngagementsService {
       targetStartDate: dto.targetStartDate,
       milestones: dto.milestones ?? templateVersion?.milestoneConfig?.milestones,
       retentionDays: dto.retentionDays ?? templateVersion?.milestoneConfig?.retentionDays,
+      sequentialMilestones: dto.sequentialMilestones ?? false,
+      confidential: dto.confidential ?? false,
     };
 
     // Validate required fields after merge
@@ -267,8 +323,11 @@ export class EngagementsService {
         salaryRange: mergedData.salaryRange,
         location: mergedData.location,
         status: EngagementStatus.PENDING_ACCEPTANCE,
+        expiresAt: this.defaultListingExpiry(),
         templateVersionId: templateVersion?.id,
         costCenterId: dto.costCenterId ?? null,
+        sequentialMilestones: mergedData.sequentialMilestones ?? false,
+        confidential: mergedData.confidential ?? false,
         milestones: { create: milestoneData },
       },
       include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
@@ -314,7 +373,7 @@ export class EngagementsService {
       });
       const pageResult = cursorPage(engagements, limit);
       return {
-        data: pageResult.data.map(this.serialize),
+        data: pageResult.data.map((e) => this.serialize(e)),
         meta: { limit, nextCursor: pageResult.nextCursor },
       };
     }
@@ -331,9 +390,40 @@ export class EngagementsService {
     ]);
 
     return {
-      data: engagements.map(this.serialize),
+      data: engagements.map((e) => this.serialize(e)),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
+  }
+
+  /**
+   * Records the invited recruiter's acceptance of the NDA for a confidential engagement (#569).
+   * Once accepted, the company identity is revealed in subsequent responses.
+   */
+  async acceptNda(engagementId: string, user: User) {
+    const engagement = await this.prisma.engagement.findUnique({
+      where: { id: engagementId },
+    });
+
+    if (!engagement) throw new NotFoundException(`Engagement ${engagementId} not found`);
+    if (engagement.recruiterAddress !== user.stellarAddress) {
+      throw new ForbiddenException('You are not the invited recruiter for this engagement');
+    }
+    if (!engagement.confidential) {
+      throw new BadRequestException('Engagement is not confidential');
+    }
+    if (engagement.ndaAccepted) {
+      throw new ConflictException('NDA has already been accepted for this engagement');
+    }
+
+    const updated = await this.prisma.engagement.update({
+      where: { id: engagementId },
+      data: { ndaAccepted: true, ndaAcceptedAt: new Date() },
+      include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
+    });
+
+    this.logger.log(`NDA accepted for engagement ${engagementId} by recruiter ${user.stellarAddress}`);
+
+    return this.serialize(updated);
   }
 
   async acceptInvite(engagementId: string, user: User) {
@@ -349,6 +439,7 @@ export class EngagementsService {
     if (engagement.status !== EngagementStatus.PENDING_ACCEPTANCE) {
       throw new ConflictException(`Engagement is not pending acceptance (current status: ${engagement.status})`);
     }
+    this.assertListingNotExpired(engagement);
 
     // Check company balance and submit on-chain now that recruiter has accepted
     const { sufficient, balance } = await this.stellar.checkTokenBalance(
@@ -495,16 +586,27 @@ export class EngagementsService {
     includeArchived?: boolean;
     overdue?: boolean | string; // true → only engagements past their targetStartDate (#470)
     costCenterId?: string;
+    includeExpired?: boolean; // #623 — expired listings are excluded from search by default
   }) {
     const {
       companyAddress, recruiterAddress, status, search, createdFrom, createdTo, tags,
       page = 1, limit = 20, cursor, sortBy, sortOrder, includeArchived, overdue, costCenterId,
+      includeExpired,
     } = filters;
 
     const where: any = {};
     if (companyAddress) where.companyAddress = companyAddress;
     if (recruiterAddress) where.recruiterAddress = recruiterAddress;
     if (costCenterId) where.costCenterId = costCenterId;
+
+    // #623 — expired listings are excluded from search unless explicitly requested
+    if (!includeExpired) {
+      where.AND = [
+        ...(where.AND ?? []),
+        { status: { not: EngagementStatus.EXPIRED } },
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      ];
+    }
 
     if (!includeArchived) {
       where.archivedAt = null;
@@ -567,7 +669,7 @@ export class EngagementsService {
       });
       const pageResult = cursorPage(engagements, limit);
       return {
-        data: pageResult.data.map(this.serialize),
+        data: pageResult.data.map((e) => this.serialize(e)),
         meta: { limit, nextCursor: pageResult.nextCursor },
       };
     }
@@ -584,7 +686,7 @@ export class EngagementsService {
     ]);
 
     return {
-      data: engagements.map(this.serialize),
+      data: engagements.map((e) => this.serialize(e)),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -610,7 +712,10 @@ export class EngagementsService {
       }
     }
 
-    return { ...this.serializeAmounts(engagement), isOverdue: isEngagementOverdue(engagement) };
+    return {
+      ...this.serializeAmounts(maskCompanyFields(engagement)),
+      isOverdue: isEngagementOverdue(engagement),
+    };
   }
 
   /**
@@ -653,6 +758,214 @@ export class EngagementsService {
       milestonesTotal: engagement.milestones.length,
       milestonesCompleted,
     };
+  }
+
+  // ----------------------------------------------------------
+  // LISTING Q&A (#622)
+  // ----------------------------------------------------------
+
+  /**
+   * A recruiter asks a question on a public listing. The asker is stored so the
+   * company can reply, but their identity is never exposed to other recruiters.
+   */
+  async askQuestion(listingId: string, user: User, body: string) {
+    if (user.role !== UserRole.RECRUITER) {
+      throw new ForbiddenException('Only recruiters may ask questions on listings');
+    }
+    if (!body || !body.trim()) {
+      throw new BadRequestException('Question body is required');
+    }
+
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingNotExpired(listing);
+
+    const question = await this.prisma.listingQuestion.create({
+      data: { listingId, askerId: user.id, body: body.trim() },
+    });
+
+    await this.notifications.notifyUser(
+      listing.companyAddress,
+      NotificationType.ENGAGEMENT_CREATED,
+      `New question on "${listing.jobTitle}"`,
+      `A recruiter asked a question on your listing "${listing.jobTitle}".`,
+      { listingId, questionId: question.id },
+    );
+
+    return this.serializeQuestion(question, user, listing);
+  }
+
+  /** The owning company answers a question and the asker is notified. */
+  async answerQuestion(listingId: string, questionId: string, user: User, answer: string) {
+    if (!answer || !answer.trim()) {
+      throw new BadRequestException('Answer body is required');
+    }
+
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingOwner(listing, user);
+
+    const question = await this.prisma.listingQuestion.findUnique({ where: { id: questionId } });
+    if (!question || question.listingId !== listingId) {
+      throw new NotFoundException(`Question ${questionId} not found on listing ${listingId}`);
+    }
+
+    const updated = await this.prisma.listingQuestion.update({
+      where: { id: questionId },
+      data: { answer: answer.trim(), answeredAt: new Date() },
+    });
+
+    await this.notifications.notifyUserById(
+      question.askerId,
+      NotificationType.ENGAGEMENT_CREATED,
+      `Your question on "${listing.jobTitle}" was answered`,
+      `The company answered your question on "${listing.jobTitle}".`,
+      { listingId, questionId },
+    );
+
+    return this.serializeQuestion(updated, user, listing);
+  }
+
+  /** The owning company hides a question from public views. */
+  async hideQuestion(listingId: string, questionId: string, user: User) {
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingOwner(listing, user);
+
+    const question = await this.prisma.listingQuestion.findUnique({ where: { id: questionId } });
+    if (!question || question.listingId !== listingId) {
+      throw new NotFoundException(`Question ${questionId} not found on listing ${listingId}`);
+    }
+
+    const updated = await this.prisma.listingQuestion.update({
+      where: { id: questionId },
+      data: { hiddenAt: new Date() },
+    });
+
+    return this.serializeQuestion(updated, user, listing);
+  }
+
+  /**
+   * Lists questions for a listing. Hidden questions are excluded unless the
+   * viewer is the owning company. Asker identity is only revealed to the asker
+   * themselves and to the owning company.
+   */
+  async listQuestions(listingId: string, viewer?: User) {
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+
+    const isOwner = !!viewer && this.isListingOwner(listing, viewer);
+    const questions = await this.prisma.listingQuestion.findMany({
+      where: {
+        listingId,
+        ...(isOwner ? {} : { hiddenAt: null }),
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return questions.map((q) => this.serializeQuestion(q, viewer, listing));
+  }
+
+  private isListingOwner(
+    listing: { companyAddress: string; companyId?: string | null },
+    user: { id?: string; stellarAddress?: string; role?: UserRole },
+  ): boolean {
+    if (user.role === UserRole.ADMIN) return true;
+    if (listing.companyId && user.id && listing.companyId === user.id) return true;
+    return !!user.stellarAddress && listing.companyAddress === user.stellarAddress;
+  }
+
+  private assertListingOwner(
+    listing: { companyAddress: string; companyId?: string | null },
+    user: { id?: string; stellarAddress?: string; role?: UserRole },
+  ): void {
+    if (!this.isListingOwner(listing, user)) {
+      throw new ForbiddenException('Only the company that owns this listing may perform this action');
+    }
+  }
+
+  /** Strips asker identity unless the viewer is the asker or the owning company. */
+  private serializeQuestion(
+    question: any,
+    viewer: { id?: string; stellarAddress?: string; role?: UserRole } | undefined,
+    listing: { companyAddress: string; companyId?: string | null },
+  ) {
+    const canSeeAsker =
+      !!viewer && (viewer.id === question.askerId || this.isListingOwner(listing, viewer));
+    const { askerId, ...rest } = question;
+    return {
+      ...rest,
+      isOwnQuestion: !!viewer && viewer.id === question.askerId,
+      ...(canSeeAsker ? { askerId } : {}),
+    };
+  }
+
+  // ----------------------------------------------------------
+  // LISTING EXPIRY & REPOST (#623)
+  // ----------------------------------------------------------
+
+  /**
+   * Scheduled sweep: closes open listings past their `expiresAt` and notifies
+   * the owning company. Guarded by a distributed lock so only one instance runs.
+   */
+  async closeExpiredListings(now = new Date()): Promise<{ closed: number }> {
+    const run = async () => {
+      const expired = await this.prisma.engagement.findMany({
+        where: {
+          expiresAt: { lte: now },
+          status: { notIn: [EngagementStatus.EXPIRED, EngagementStatus.COMPLETED, EngagementStatus.CANCELLED] },
+        },
+      });
+
+      for (const listing of expired) {
+        await this.prisma.engagement.update({
+          where: { id: listing.id },
+          data: { status: EngagementStatus.EXPIRED },
+        });
+
+        await this.notifications.notifyUser(
+          listing.companyAddress,
+          NotificationType.ENGAGEMENT_CANCELLED,
+          `Listing expired: ${listing.jobTitle}`,
+          `Your listing "${listing.jobTitle}" (${listing.id}) has expired and is no longer visible in search. You can repost it to reopen.`,
+          { engagementId: listing.id },
+        );
+      }
+
+      if (expired.length > 0) {
+        this.logger.log(`Closed ${expired.length} expired listing(s)`);
+      }
+      return { closed: expired.length };
+    };
+
+    if (!this.locks) return run();
+    return this.locks.withLock(LISTING_EXPIRY_LOCK_KEY, LISTING_EXPIRY_LOCK_TTL_MS, run);
+  }
+
+  /** Reopens an expired listing with a fresh expiry window (company only). */
+  async repost(listingId: string, user: User, expiryDays?: number) {
+    const listing = await this.prisma.engagement.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listing ${listingId} not found`);
+    this.assertListingOwner(listing, user);
+
+    if (listing.status !== EngagementStatus.EXPIRED && !this.isListingExpired(listing)) {
+      throw new ConflictException('Only an expired listing can be reposted');
+    }
+
+    const days = expiryDays && expiryDays > 0 ? expiryDays : (Number(process.env.LISTING_EXPIRY_DAYS) || DEFAULT_LISTING_EXPIRY_DAYS);
+    const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+
+    const updated = await this.prisma.engagement.update({
+      where: { id: listingId },
+      data: {
+        status: EngagementStatus.PENDING_ACCEPTANCE,
+        expiresAt,
+      },
+      include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
+    });
+
+    this.logger.log(`Listing ${listingId} reposted, new expiry ${expiresAt.toISOString()}`);
+    return this.serialize(updated);
   }
 
   // ----------------------------------------------------------
@@ -879,16 +1192,22 @@ export class EngagementsService {
         ? await this.fetchUsdRate(engagement.tokenAddress)
         : null;
 
+      const newStatus = statusMap[onChain.status] ?? EngagementStatus.ACTIVE;
+
       await this.prisma.engagement.update({
         where: { id: engagementId },
         data: {
-          status: statusMap[onChain.status] ?? EngagementStatus.ACTIVE,
+          status: newStatus,
           releasedAmount,
           escrowBalance,
           fundingShortfall,
           ...(fundingRateUsd != null ? { fundingRateUsd, fundingRateAt: new Date() } : {}),
         },
       });
+
+      if (newStatus === EngagementStatus.COMPLETED && engagement.status !== EngagementStatus.COMPLETED) {
+        await this.sendSurveyNotifications(engagementId);
+      }
 
       if (fundingShortfall && !engagement.fundingShortfall) {
         const message =
@@ -929,13 +1248,13 @@ export class EngagementsService {
     requestingUserId: string,
     reason?: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const current = await tx.engagement.findUniqueOrThrow({
         where: { id: engagementId },
         select: { status: true },
       });
 
-      const updated = await tx.engagement.update({
+      const result = await tx.engagement.update({
         where: { id: engagementId },
         data: { status: newStatus },
       });
@@ -948,8 +1267,197 @@ export class EngagementsService {
         reason,
       });
 
-      return updated;
+      return result;
     });
+
+    if (newStatus === EngagementStatus.COMPLETED) {
+      await this.sendSurveyNotifications(engagementId);
+    }
+
+    return updated;
+  }
+
+  // ----------------------------------------------------------
+  // POST-ENGAGEMENT SATISFACTION SURVEY (#617)
+  // ----------------------------------------------------------
+
+  /**
+   * Sends an NPS-style survey notification to both parties when an engagement
+   * completes. Failures are logged and swallowed so completion is never blocked.
+   */
+  async sendSurveyNotifications(engagementId: string): Promise<void> {
+    try {
+      const engagement = await this.prisma.engagement.findUnique({
+        where: { id: engagementId },
+        select: { id: true, jobTitle: true, companyAddress: true, recruiterAddress: true },
+      });
+      if (!engagement) return;
+
+      const title = `How did "${engagement.jobTitle}" go?`;
+      const message =
+        `The engagement "${engagement.jobTitle}" (${engagementId}) has completed. ` +
+        `Please rate your satisfaction from 0 to 10.`;
+
+      const recipients = [engagement.companyAddress, engagement.recruiterAddress].filter(Boolean);
+      await Promise.allSettled(
+        recipients.map((address) =>
+          this.notifications.notifyUser(
+            address,
+            NotificationType.SURVEY_REQUEST,
+            title,
+            message,
+            { engagementId, surveyUrl: `/engagements/${engagementId}/survey` },
+          ),
+        ),
+      );
+    } catch (error) {
+      this.logger.error(`Failed to send survey notifications for ${engagementId}`, error?.message);
+    }
+  }
+
+  /**
+   * Records a post-engagement satisfaction response (score 0–10, optional comment).
+   * Only parties to the engagement may respond, and each user may respond once.
+   */
+  async submitSurvey(
+    engagementId: string,
+    user: { id: string; stellarAddress?: string; role: string },
+    dto: { score: number; comment?: string },
+  ) {
+    const engagement = await this.prisma.engagement.findUnique({
+      where: { id: engagementId },
+      select: { id: true, companyAddress: true, recruiterAddress: true, arbiterAddress: true },
+    });
+    if (!engagement) throw new NotFoundException(`Engagement ${engagementId} not found`);
+
+    if (user.role !== UserRole.ADMIN) {
+      const parties = [engagement.companyAddress, engagement.recruiterAddress];
+      if (!user.stellarAddress || !parties.includes(user.stellarAddress)) {
+        throw new ForbiddenException('Only parties to this engagement may submit a survey response');
+      }
+    }
+
+    const score = dto?.score;
+    if (typeof score !== 'number' || !Number.isInteger(score) || score < 0 || score > 10) {
+      throw new BadRequestException('score must be an integer between 0 and 10');
+    }
+
+    const existing = await this.prisma.engagementSurveyResponse.findUnique({
+      where: { engagementId_userId: { engagementId, userId: user.id } },
+    });
+    if (existing) {
+      throw new ConflictException('You have already submitted a survey response for this engagement');
+    }
+
+    const response = await this.prisma.engagementSurveyResponse.create({
+      data: {
+        engagementId,
+        userId: user.id,
+        score,
+        comment: dto.comment ?? null,
+      },
+    });
+
+    this.logger.log(`Survey response recorded for engagement ${engagementId} by user ${user.id}`);
+    return response;
+  }
+
+  /**
+   * Returns the caller's own survey response for an engagement. Responses are
+   * never exposed to the other party — only the respondent or an admin may read them.
+   */
+  async getSurveyResponse(
+    engagementId: string,
+    user: { id: string; role: string },
+  ) {
+    const response = await this.prisma.engagementSurveyResponse.findUnique({
+      where: { engagementId_userId: { engagementId, userId: user.id } },
+    });
+    if (!response) {
+      throw new NotFoundException('No survey response found for this engagement');
+    }
+    return response;
+  }
+
+  /**
+   * Computes Net Promoter Score over time for admins.
+   * Promoters: 9–10, Passives: 7–8, Detractors: 0–6.
+   * NPS = ((promoters - detractors) / total) * 100, rounded to 2 decimals.
+   */
+  async getNpsOverTime(options: { from?: string; to?: string; granularity?: 'day' | 'week' | 'month' } = {}) {
+    const { from, to, granularity = 'month' } = options;
+
+    const where: any = {};
+    if (from || to) {
+      where.createdAt = {};
+      if (from) where.createdAt.gte = new Date(from);
+      if (to) where.createdAt.lte = new Date(to);
+    }
+
+    const responses = await this.prisma.engagementSurveyResponse.findMany({
+      where,
+      select: { score: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const bucketKey = (date: Date): string => {
+      const d = new Date(date);
+      if (granularity === 'day') return d.toISOString().slice(0, 10);
+      if (granularity === 'week') {
+        const day = d.getUTCDay();
+        const diff = (day + 6) % 7; // Monday-based week start
+        d.setUTCDate(d.getUTCDate() - diff);
+        return d.toISOString().slice(0, 10);
+      }
+      return d.toISOString().slice(0, 7);
+    };
+
+    const buckets = new Map<string, { promoters: number; passives: number; detractors: number; total: number }>();
+    let promoters = 0;
+    let passives = 0;
+    let detractors = 0;
+
+    for (const r of responses) {
+      const key = bucketKey(r.createdAt);
+      const bucket = buckets.get(key) ?? { promoters: 0, passives: 0, detractors: 0, total: 0 };
+      bucket.total++;
+      if (r.score >= 9) {
+        bucket.promoters++;
+        promoters++;
+      } else if (r.score >= 7) {
+        bucket.passives++;
+        passives++;
+      } else {
+        bucket.detractors++;
+        detractors++;
+      }
+      buckets.set(key, bucket);
+    }
+
+    const computeNps = (p: number, d: number, total: number): number | null =>
+      total === 0 ? null : Math.round(((p - d) / total) * 10000) / 100;
+
+    const series = Array.from(buckets.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([period, b]) => ({
+        period,
+        total: b.total,
+        promoters: b.promoters,
+        passives: b.passives,
+        detractors: b.detractors,
+        nps: computeNps(b.promoters, b.detractors, b.total),
+      }));
+
+    const total = responses.length;
+    return {
+      granularity,
+      totalResponses: total,
+      promoters,
+      passives,
+      detractors,
+      nps: computeNps(promoters, detractors, total),
+      series,
+    };
   }
 
   // ----------------------------------------------------------
@@ -1103,6 +1611,39 @@ export class EngagementsService {
     return this.serialize(updated);
   }
 
+  /**
+   * Updates engagement-level settings such as sequential milestone approval (#473)
+   * and confidential mode (#569).
+   */
+  async updateSettings(
+    engagementId: string,
+    settings: { sequentialMilestones?: boolean; confidential?: boolean },
+  ): Promise<any> {
+    const engagement = await this.prisma.engagement.findUnique({
+      where: { id: engagementId },
+    });
+    if (!engagement) {
+      throw new NotFoundException(`Engagement ${engagementId} not found`);
+    }
+
+    const data: Record<string, boolean> = {};
+    if (settings.sequentialMilestones !== undefined) {
+      data.sequentialMilestones = settings.sequentialMilestones;
+    }
+    if (settings.confidential !== undefined) {
+      data.confidential = settings.confidential;
+    }
+
+    const updated = await this.prisma.engagement.update({
+      where: { id: engagementId },
+      data,
+      include: { milestones: { orderBy: { milestoneIndex: 'asc' } } },
+    });
+
+    this.logger.log(`Settings updated on engagement ${engagementId}`);
+    return this.serialize(updated);
+  }
+
   // ----------------------------------------------------------
   // CSV BULK IMPORT (#254)
   // ----------------------------------------------------------
@@ -1223,13 +1764,14 @@ export class EngagementsService {
   }
 
   private serialize(engagement: any) {
+    const masked = maskCompanyFields(engagement);
     return {
-      ...engagement,
-      totalAmount: engagement.totalAmount?.toString(),
-      releasedAmount: engagement.releasedAmount?.toString(),
-      escrowBalance: engagement.escrowBalance?.toString() ?? null,
-      isOverdue: isEngagementOverdue(engagement),
-      milestones: engagement.milestones?.map((m: any) => ({
+      ...masked,
+      totalAmount: masked.totalAmount?.toString(),
+      releasedAmount: masked.releasedAmount?.toString(),
+      escrowBalance: masked.escrowBalance?.toString() ?? null,
+      isOverdue: isEngagementOverdue(masked),
+      milestones: masked.milestones?.map((m: any) => ({
         ...m,
         paymentReleased: m.paymentReleased?.toString() ?? null,
       })),
@@ -1302,6 +1844,10 @@ export class EngagementsService {
     this.logger.log(
       `Admin ${adminId} updated engagement ${engagementId} status from ${oldStatus} to ${newStatus}. Reason: ${reason}`,
     );
+
+    if (newStatus === EngagementStatus.COMPLETED && oldStatus !== EngagementStatus.COMPLETED) {
+      await this.sendSurveyNotifications(engagementId);
+    }
 
     return this.findOne(engagementId);
   }

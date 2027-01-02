@@ -5,12 +5,14 @@ import { ThrottlerModule } from "@nestjs/throttler";
 import { ScheduleModule } from "@nestjs/schedule";
 import { TerminusModule } from "@nestjs/terminus";
 import { BullModule } from "@nestjs/bullmq";
+import { json, urlencoded } from "express";
 import { AppCacheModule } from "./common/cache/cache.module";
 import { DistributedLockModule } from "./common/lock/distributed-lock.module";
 import { envValidationSchema } from "./config/env.validation";
 import { AppLoggerModule } from "./common/logger/logger.module";
 import { RequestIdMiddleware } from "./common/middleware/request-id.middleware";
 import { EtagInterceptor } from "./common/interceptors/etag.interceptor";
+import { ErrorI18nModule } from "./common/i18n/error-i18n.module";
 import { SecurityEventsModule } from "./common/security-events/security-events.module";
 import { QueuesModule } from "./queues/queues.module";
 
@@ -58,6 +60,14 @@ export function shouldSkipThrottle(req: { path?: string; url?: string; originalU
   return path === '/health' || path === '/health/live' || path === '/health/ready' || path === '/status';
 }
 
+const DEFAULT_BODY_LIMIT = '100kb';
+const IMPORT_BODY_LIMIT = '25mb';
+
+function isImportRoute(req: { path?: string; url?: string; originalUrl?: string }): boolean {
+  const path = req.path ?? req.originalUrl?.split('?')[0] ?? req.url?.split('?')[0] ?? '';
+  return /\/import(\/|$)/.test(path);
+}
+
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true, load: [stellarConfig] }),
@@ -74,6 +84,7 @@ export function shouldSkipThrottle(req: { path?: string; url?: string; originalU
     AppCacheModule,
     DistributedLockModule,
     AppLoggerModule,
+    ErrorI18nModule,
     SecurityEventsModule,
     BullModule.forRootAsync({
       imports: [ConfigModule],
@@ -131,5 +142,14 @@ export function shouldSkipThrottle(req: { path?: string; url?: string; originalU
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {
     consumer.apply(RequestIdMiddleware).forRoutes("*");
+    consumer
+      .apply((req: any, res: any, next: any) => {
+        const limit = isImportRoute(req) ? IMPORT_BODY_LIMIT : DEFAULT_BODY_LIMIT;
+        json({ limit })(req, res, (err?: any) => {
+          if (err) return next(err);
+          urlencoded({ limit, extended: true })(req, res, next);
+        });
+      })
+      .forRoutes("*");
   }
 }

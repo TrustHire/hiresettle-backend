@@ -5,6 +5,7 @@ import {
   GraphqlUser,
 } from "../graphql.types";
 import { GraphqlContext } from "../loaders/graphql-loaders";
+import { maskConfidentialCompany } from "../../engagements/confidential-masking";
 
 /**
  * Relation fields of Engagement (#515). Each field goes through a
@@ -14,11 +15,17 @@ import { GraphqlContext } from "../loaders/graphql-loaders";
 @Resolver(() => GraphqlEngagement)
 export class EngagementFieldsResolver {
   @ResolveField(() => GraphqlUser)
-  company(
+  async company(
     @Parent() engagement: GraphqlEngagement,
     @Context() ctx: GraphqlContext,
   ): Promise<GraphqlUser | null> {
-    return ctx.loaders.companies.load(engagement.companyAddress);
+    const company = await ctx.loaders.companies.load(
+      engagement.companyAddress,
+    );
+    if (!company) {
+      return null;
+    }
+    return maskConfidentialCompany(company, engagement, ctx.viewerAddress);
   }
 
   @ResolveField(() => GraphqlUser)

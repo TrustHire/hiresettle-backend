@@ -50,6 +50,7 @@ import { AuthService, RequestMeta } from '../auth/auth.service';
 import { ApiKeysService } from '../auth/api-keys.service';
 import { CreateApiKeyDto } from '../auth/dto/create-api-key.dto';
 import { UpdateApiKeyLimitsDto } from '../auth/dto/update-api-key-limits.dto';
+import { EngagementSurveyService } from '../engagements/engagement-survey.service';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -70,6 +71,7 @@ export class AdminController {
     private readonly authService: AuthService,
     private readonly apiKeys: ApiKeysService,
     private readonly maintenanceMode: MaintenanceModeService,
+    private readonly engagementSurveys: EngagementSurveyService,
   ) {}
 
   @Get('maintenance-mode')
@@ -460,5 +462,31 @@ export class AdminController {
   @ApiParam({ name: 'id', description: 'API key ID' })
   getApiKeyUsage(@Param('id') id: string) {
     return this.apiKeys.getUsage(id);
+  }
+
+  // ────────────────────────────────────────────────────────────────
+  // Issue #617 — Post-engagement satisfaction survey (NPS over time)
+  // ────────────────────────────────────────────────────────────────
+
+  @Get('surveys/nps')
+  @ApiOperation({ summary: 'Get NPS over time from post-engagement surveys (ADMIN only)' })
+  @ApiQuery({ name: 'from', required: false, description: 'ISO 8601 start date' })
+  @ApiQuery({ name: 'to', required: false, description: 'ISO 8601 end date' })
+  @ApiQuery({
+    name: 'granularity',
+    required: false,
+    enum: ['daily', 'weekly', 'monthly'],
+    description: 'Bucket size for the time series',
+  })
+  @ApiResponse({ status: 200, description: 'NPS time series retrieved' })
+  @ApiResponse({ status: 400, description: 'Invalid date range or granularity' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  getSurveyNps(
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('granularity') granularity?: 'daily' | 'weekly' | 'monthly',
+  ) {
+    return this.engagementSurveys.getNpsOverTime({ from, to, granularity });
   }
 }

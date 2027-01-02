@@ -31,7 +31,13 @@ export class CreateApiKeyDto {
   @IsUUID()
   companyId?: string;
 
-  @ApiPropertyOptional({ description: 'ISO expiry; omit for non-expiring keys' })
+  @ApiPropertyOptional({
+    description:
+      'ISO 8601 expiry timestamp for the key (e.g. 2025-12-31T23:59:59.000Z). ' +
+      'Omit for a non-expiring key (existing keys keep working until changed). ' +
+      'When a maximum key lifetime is configured via SystemConfig, the expiry must not exceed it.',
+    example: '2025-12-31T23:59:59.000Z',
+  })
   @IsOptional()
   @IsDateString()
   expiresAt?: string;
