@@ -1,4 +1,10 @@
-# Dependency Vulnerability Scanning
+# Security
+
+## JWT signing keys
+
+For access-token signing key management, rotation, JWKS consumer guidance, and leaked-key incident response, see [JWT signing keys and JWKS](./jwt-keys.md).
+
+## Dependency Vulnerability Scanning
 
 This document describes how HireSettle backend detects and triages known
 vulnerabilities in npm dependencies.

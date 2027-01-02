@@ -147,8 +147,15 @@ Also set non-secret but required configuration for production (see
 `ALLOWED_TOKENS`, `SMTP_HOST`, `SMTP_USER`, `S3_ACCESS_KEY_ID`,
 `S3_REGION`, and `S3_BUCKET`.
 
+## Kubernetes (Helm)
+
+A reference Helm chart is provided in [`helm/hiresettle-backend`](../helm/hiresettle-backend/).
+See [Kubernetes deployment](./kubernetes.md) for values, probe/health-endpoint mapping,
+secrets, migration init container behavior, horizontal scaling, and staging/production install examples.
+
 ## Related docs
 
+- [Kubernetes deployment](./kubernetes.md)
 - [Secret management & rotation](./secrets.md)
 - [On-call runbook](./runbook.md)
 - [Architecture](./architecture.md)

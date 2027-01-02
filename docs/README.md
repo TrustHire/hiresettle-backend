@@ -31,6 +31,7 @@ This directory contains the technical documentation for the HireSettle backend.
 | [Multi-Currency](./multi-currency.md) | `ALLOWED_TOKENS` configuration for accepting multiple Stellar token contracts. |
 | [Multisig Escrow](./multisig-escrow.md) | Multisig company escrow accounts: signer sets, thresholds, and creating, signing, and submitting pending transactions. |
 | [Notifications Guide](./notifications-guide.md) | How in-app, email, and SSE notifications are delivered and configured. |
+| [Chat Integrations](./chat-integrations.md) | Slack, Discord, Teams (and Telegram status) webhook setup, events, retries, and example payloads. |
 | [OpenAPI Guide](./openapi-guide.md) | Swagger UI access, OpenAPI decorator conventions, and schema generation. |
 | [Performance](./performance.md) | k6 performance test scenarios, p95 SLO target, and how to add new scenarios. |
 | [Queues](./queues.md) | BullMQ queue names, producers, processors, retry settings, Bull Board access, and dead-letter event requeueing. |
