@@ -17,6 +17,7 @@ datasource db {
 
 enum EngagementStatus {
   PENDING_ACCEPTANCE
+  PENDING_REVIEW
   ACTIVE
   COMPLETED
   CANCELLED
@@ -242,6 +243,8 @@ model User {
   kycReviewedBy  String?        // admin userId who approved/rejected
   kycRejectionReason String?
   locale         String         @default("en") // email template locale, falls back to English (#281)
+  preferredPayoutAsset String?  // Recruiter preferred payout asset (must be in ALLOWED_TOKENS)
+  maxPayoutSlippageBps Int?     @default(100) // Max slippage for path payments, basis points
   allowedCustomFields String[]  @default([]) // COMPANY only: permitted keys for engagement customFields
   slackWebhookUrl String?       // Slack incoming-webhook URL for notification alerts (#277)
   discordWebhookUrl String?     // Discord incoming-webhook URL for notification alerts (#278)
@@ -429,6 +432,11 @@ model Engagement {
   fundingRateUsd    Float?
   fundingRateAt     DateTime?
   costCenterId      String?           // optional department cost center (#547)
+  riskScore         Int               @default(0)
+  riskSignals       String[]          @default([])
+  riskReviewedAt    DateTime?
+  riskReviewedBy    String?
+  riskReviewNote    String?
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
 
