@@ -11,6 +11,9 @@ Company billing routes use the authenticated company's account (`UserRole.COMPAN
 - `GET /api/v1/companies/me/credits/transactions` — paginated prepaid credit ledger history
 - `GET /api/v1/billing/export` — billing history CSV export (`COMPANY` sees own records; `ADMIN` sees all)
 
+To push released payments and platform fees into Xero or QuickBooks
+automatically, see [Accounting export](./accounting-export.md).
+
 Optional `from` and `to` query parameters are ISO dates. If neither is given,
 the service uses the current calendar month. Engagements are included when
 their `createdAt` is within the inclusive date range.

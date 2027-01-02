@@ -6,6 +6,7 @@ This directory contains the technical documentation for the HireSettle backend.
 
 | Document | Description |
 |----------|-------------|
+| [Accounting Export](./accounting-export.md) | Connecting Xero or QuickBooks, account mappings, what is synced, sync schedule and log, and troubleshooting. |
 | [Admin Guide](./admin-guide.md) | Admin-only API endpoints, required role, and admin user management. |
 | [Admin CLI](./cli.md) | Every CLI command, its arguments, examples, and required environment variables. |
 | [Alerts](./alerts.md) | Prometheus alerting rules for latency, error rate, queue depth, and pool exhaustion. |
