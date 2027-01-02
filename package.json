@@ -45,7 +45,7 @@
     "@nestjs/mapped-types": "^2.0.0",
     "@nestjs/passport": "^10.0.0",
     "@nestjs/platform-express": "^10.0.0",
-    "@nestjs/schedule": "^4.0.0",
+    "@nestjs/schedule": "^12.0.5",
     "@nestjs/swagger": "^7.1.0",
     "@nestjs/terminus": "^10.1.0",
     "@nestjs/throttler": "^5.0.0",
