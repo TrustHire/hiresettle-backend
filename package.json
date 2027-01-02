@@ -91,7 +91,7 @@
     "@commitlint/config-conventional": "^21.1.0",
     "@hey-api/openapi-ts": "^0.99.0",
     "@humanwhocodes/object-schema": "^2.0.3",
-    "@nestjs/cli": "^10.0.0",
+    "@nestjs/cli": "^12.1.0",
     "@nestjs/schematics": "^10.0.0",
     "@nestjs/testing": "^10.0.0",
     "@nodelib/fs.scandir": "^4.0.1",
