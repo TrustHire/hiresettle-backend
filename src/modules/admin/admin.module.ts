@@ -24,6 +24,8 @@ import { BullModule } from '@nestjs/bullmq';
 import { SystemConfigController } from './system-config.controller';
 import { JobsController } from './jobs.controller';
 import { JobsService, MANAGED_QUEUES } from './jobs.service';
+import { DataRetentionModule } from '../data-retention/data-retention.module';
+import { AdminCandidateErasureService } from './admin-candidate-erasure.service';
 
 @Module({
   imports: [
@@ -34,6 +36,7 @@ import { JobsService, MANAGED_QUEUES } from './jobs.service';
     AuthModule,
     MaintenanceModeModule,
     DisputesModule,
+    DataRetentionModule,
     BullModule.registerQueue(...MANAGED_QUEUES.map((name) => ({ name }))),
   ],
   controllers: [AdminController, SystemConfigController, JobsController],
@@ -52,6 +55,7 @@ import { JobsService, MANAGED_QUEUES } from './jobs.service';
     IncomingPaymentPollerService,
     UnmatchedPaymentsService,
     JobsService,
+    AdminCandidateErasureService,
   ],
   exports: [AdminUsersService],
 })

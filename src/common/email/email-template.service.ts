@@ -11,6 +11,40 @@ const DEFAULT_LOCALE = 'en';
 // which exposes the block via `{{> @partial-block}}` (plain Handlebars).
 const BASE_FALLBACK_SOURCE = '{{#> base}}<p>{{message}}</p>{{/base}}';
 
+// HireSettle default branding, used whenever a company has no branding set.
+export const DEFAULT_BRANDING = {
+  logoUrl: 'https://cdn.hiresettle.com/branding/hiresettle-logo.png',
+  accentColour: '#1F6FEB',
+} as const;
+
+const HEX_COLOUR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+export interface EmailBranding {
+  logoUrl?: string | null;
+  accentColour?: string | null;
+}
+
+/**
+ * Validates a hex colour (#RGB or #RRGGBB). Returns the normalised value or
+ * null when the input is missing or not a valid hex colour.
+ */
+export function normalizeHexColour(value?: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  return HEX_COLOUR_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Only http(s) URLs are accepted for logos so the image is always fetched
+ * from a presigned or CDN URL rather than inlined (data:, cid:, etc.).
+ */
+function normalizeLogoUrl(value?: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  return trimmed;
+}
+
 /**
  * EmailTemplateService
  *
@@ -49,17 +83,37 @@ export class EmailTemplateService {
     locale?: string | null,
     context: Record<string, any> = {},
   ): string {
+    const brandedContext = this.withBranding(context);
     const localeDir = this.resolveLocaleDir(templateName, locale);
     if (localeDir) {
       const compiled = this.getCompiled(templateName, localeDir);
       const base = this.getCompiledBase(localeDir);
-      return compiled(context, { partials: { base } });
+      return compiled(brandedContext, { partials: { base } });
     }
 
     // No dedicated template in any locale — render the English base layout
     // with the plain message text so emailing never errors.
     const base = this.getCompiledBase(DEFAULT_LOCALE);
-    return this.baseFallback(context, { partials: { base } });
+    return this.baseFallback(brandedContext, { partials: { base } });
+  }
+
+  /**
+   * Merges company branding into the render context, falling back to the
+   * HireSettle defaults when the logo or accent colour is unset or invalid.
+   * The logo is always a remote (presigned/CDN) URL, never inlined.
+   */
+  private withBranding(context: Record<string, any>): Record<string, any> {
+    const branding: EmailBranding = context.branding ?? {};
+    const logoUrl = normalizeLogoUrl(branding.logoUrl) ?? DEFAULT_BRANDING.logoUrl;
+    const accentColour =
+      normalizeHexColour(branding.accentColour) ?? DEFAULT_BRANDING.accentColour;
+
+    return {
+      ...context,
+      branding: { logoUrl, accentColour },
+      logoUrl,
+      accentColour,
+    };
   }
 
   /**

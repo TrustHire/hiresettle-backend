@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Notification } from './entities/notification.entity';
@@ -93,6 +93,58 @@ export class NotificationsService {
     }
 
     return delivered;
+  }
+
+  async findAll(
+    userId: string,
+    options: {
+      types?: string[];
+      page?: number;
+      limit?: number;
+    } = {},
+  ): Promise<{ items: Notification[]; total: number; page: number; limit: number }> {
+    const page = options.page && options.page > 0 ? options.page : 1;
+    const limit = options.limit && options.limit > 0 ? options.limit : 20;
+    const types = this.validateTypes(options.types);
+
+    const queryBuilder = this.notificationRepository
+      .createQueryBuilder('notification')
+      .where('notification.userId = :userId', { userId });
+
+    if (types.length > 0) {
+      queryBuilder.andWhere('notification.type IN (:...types)', { types });
+    }
+
+    const [items, total] = await queryBuilder
+      .orderBy('notification.createdAt', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit)
+      .getManyAndCount();
+
+    return { items, total, page, limit };
+  }
+
+  private validateTypes(types?: string[]): NotificationType[] {
+    if (!types || types.length === 0) {
+      return [];
+    }
+
+    const validTypes = Object.values(NotificationType);
+    const normalized = types
+      .flatMap((type) => type.split(','))
+      .map((type) => type.trim())
+      .filter((type) => type.length > 0);
+
+    const invalid = normalized.filter(
+      (type) => !validTypes.includes(type as NotificationType),
+    );
+    if (invalid.length > 0) {
+      throw new BadRequestException(
+        `Invalid notification type(s): ${invalid.join(', ')}`,
+      );
+    }
+
+    return Array.from(new Set(normalized)) as NotificationType[];
   }
 
   private async deliver(notification: Notification): Promise<Notification> {
